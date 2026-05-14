@@ -19,3 +19,6 @@ _transport-tcp    = []
 [dependencies]
 rusb       = { version = "0.9", optional = true }
 serialport = { version = "4",   optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }

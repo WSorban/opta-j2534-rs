@@ -115,6 +115,16 @@ const CTRL_LEN: usize = 20;
 /// Maximum number of simultaneous software filters per channel.
 const MAX_FILTERS: usize = 8;
 
+/// USB Vendor ID for WCH CH340/CH341 USB-serial chips used by Seeed analyzers.
+const CH340_VID: u16 = 0x1A86;
+
+// ── COM port discovery ────────────────────────────────────────────────────────
+
+/// Return all serial port names whose USB VID matches the CH340 chip.
+fn find_ch340_ports() -> Vec<String> {
+    crate::discover::find_serial_ports(Some(CH340_VID))
+}
+
 // ── Baud rate table ───────────────────────────────────────────────────────────
 
 /// Map a J2534 CAN bus bit rate (Hz) to the device's 1-byte code.
@@ -210,16 +220,30 @@ const DLL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Seeed Studio USB-CAN Analyzer (and compatible clones).
 ///
+/// # Discovery
+///
+/// `SeeedDevice::new()` creates a handle with no fixed port.  On `open()` the
+/// driver scans for CH340 USB-serial adapters and either auto-selects the only
+/// one found or shows a GUI picker when multiple devices are present.
+///
+/// Use `SeeedDevice::with_port("COM3")` to bypass discovery and open a
+/// specific port directly.
+///
 /// # Example
 /// ```ignore
-/// let mut dev = SeeedDevice::new("COM3");
+/// // Auto-discover the port:
+/// let mut dev = SeeedDevice::new();
 /// let device_id = dev.open(None)?;
+///
+/// // Or pin a specific port:
+/// let mut dev = SeeedDevice::with_port("COM3");
+/// let device_id = dev.open(None)?;
+///
 /// let channel_id = dev.connect(device_id, 0x05, 0, 500_000)?;
-/// dev.start_msg_filter(channel_id, &Filter { filter_type: PASS_FILTER, … })?;
 /// let msgs = dev.read_msgs(channel_id, 10, 100)?;
 /// ```
 pub struct SeeedDevice {
-    /// Serial port name, e.g. `"COM3"` or `"/dev/ttyUSB0"`.
+    /// Fixed serial port name.  Empty string means "discover on open".
     port_name: String,
     transport: Option<SerialTransport>,
     channel: Option<Channel>,
@@ -227,8 +251,18 @@ pub struct SeeedDevice {
 }
 
 impl SeeedDevice {
-    /// Create a new (unopened) handle for the device on `port`.
-    pub fn new(port: impl Into<String>) -> Self {
+    /// Create a handle that will auto-discover the CH340 port on `open()`.
+    pub fn new() -> Self {
+        Self {
+            port_name: String::new(),
+            transport: None,
+            channel: None,
+            last_error: String::new(),
+        }
+    }
+
+    /// Create a handle pinned to a specific serial port, bypassing discovery.
+    pub fn with_port(port: impl Into<String>) -> Self {
         Self {
             port_name: port.into(),
             transport: None,
@@ -425,8 +459,25 @@ impl SeeedDevice {
 // ── Device trait ──────────────────────────────────────────────────────────────
 
 impl Device for SeeedDevice {
-    fn open(&mut self, _name: Option<&str>) -> Result<u32, DeviceError> {
-        let t = SerialTransport::open(&self.port_name, SERIAL_BAUD, SERIAL_TIMEOUT)?;
+    fn open(&mut self, name: Option<&str>) -> Result<u32, DeviceError> {
+        let port = if !self.port_name.is_empty() {
+            // Port was pinned at construction time.
+            self.port_name.clone()
+        } else if let Some(n) = name.filter(|s| !s.is_empty()) {
+            // Caller supplied a name (non-standard extension; spec says reserved/NULL).
+            n.to_owned()
+        } else {
+            // Auto-discover CH340 devices and let the user pick if needed.
+            let ports = find_ch340_ports();
+            if ports.is_empty() {
+                return Err(DeviceError::Internal(
+                    "No CH340 (Seeed USB-CAN) device found".to_owned(),
+                ));
+            }
+            crate::discover::select_port(&ports)?
+        };
+        self.port_name = port.clone();
+        let t = SerialTransport::open(&port, SERIAL_BAUD, SERIAL_TIMEOUT)?;
         self.transport = Some(t);
         Ok(DEVICE_ID)
     }

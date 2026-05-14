@@ -26,6 +26,7 @@
 pub mod backends;
 pub mod device;
 pub mod devices;
+pub mod discover;
 pub mod error;
 pub mod transport;
 pub mod types;
