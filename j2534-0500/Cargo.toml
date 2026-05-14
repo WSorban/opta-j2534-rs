@@ -6,4 +6,9 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+device-loopback = ["j2534-core/device-loopback"]
+device-opta     = ["j2534-core/device-opta"]
+
 [dependencies]
+j2534-core = { path = "../j2534-core" }

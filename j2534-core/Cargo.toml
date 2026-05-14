@@ -1,0 +1,20 @@
+[package]
+name = "j2534-core"
+version = "0.1.0"
+edition = "2024"
+
+# User-facing device feature flags.
+# Each device pulls in the transport dep(s) it needs via internal markers.
+[features]
+device-loopback = []
+device-opta     = ["dep:rusb", "_transport-usb"]
+
+# Internal transport markers — not intended to be set directly by users.
+# Add a new device feature that sets one of these when it needs that transport.
+_transport-usb    = []
+_transport-serial = ["dep:serialport"]
+_transport-tcp    = []
+
+[dependencies]
+rusb       = { version = "0.9", optional = true }
+serialport = { version = "4",   optional = true }

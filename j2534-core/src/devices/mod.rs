@@ -1,0 +1,16 @@
+//! Device implementations, one per target device.
+//!
+//! Enable a device at build time by setting its feature flag in the consuming
+//! crate (e.g. `--features device-opta`).  The device implementation
+//! internally selects and configures the appropriate transport.
+//!
+//! | Module    | Feature           | Transport  |
+//! |-----------|-------------------|------------|
+//! | loopback  | `device-loopback` | none       |
+//! | opta      | `device-opta`     | USB bulk   |
+
+#[cfg(feature = "device-loopback")]
+pub mod loopback;
+
+#[cfg(feature = "device-opta")]
+pub mod opta;

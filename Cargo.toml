@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "j2534-core",
     "j2534-0404",
     "j2534-0500",
 ]
