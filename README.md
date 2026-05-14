@@ -94,31 +94,44 @@ Message filtering is implemented in software — up to 8 simultaneous PASS or BL
 ### Prerequisites
 
 - Rust toolchain via [rustup](https://rustup.rs)
+- 32-bit MSVC target (required, see below): `rustup target add i686-pc-windows-msvc`
 - For `device-opta`: a working libusb installation, or let `rusb` build its bundled vendored copy
-- For 32-bit spec-compliant builds: `rustup target add i686-pc-windows-msvc`
+
+### Default target: 32-bit Windows
+
+`.cargo/config.toml` sets `i686-pc-windows-msvc` as the default build target for the workspace.  This is the spec-compliant target — the J2534 standard requires a 32-bit DLL so that the stdcall (`WINAPI`) calling convention is correct.  The `extern "system"` annotation in Rust maps to stdcall automatically on 32-bit Windows.
+
+Install the target once before building:
+
+```powershell
+rustup target add i686-pc-windows-msvc
+```
+
+For development or testing on a 64-bit host without needing a spec-compliant DLL, pass the host target explicitly:
+
+```powershell
+cargo build --target x86_64-pc-windows-msvc -p j2534-0404 --features device-seeedstudio
+```
 
 ### Using the build tool (recommended)
 
 The workspace includes an `xtask` build tool that compiles the DLL and names the output file after the target device.  Use it via the `cargo xtask` alias:
 
 ```powershell
-# Debug build — output: target\debug\j2534_0404_seeedstudio.dll
+# Debug build (32-bit) — output: target\i686-pc-windows-msvc\debug\j2534_0404_seeedstudio.dll
 cargo xtask build --device seeedstudio
 
 # Release build
 cargo xtask build --device seeedstudio --release
 
 # v05.00 API
-cargo xtask build --device seeedstudio --api 0500
-
-# Spec-compliant 32-bit DLL
-cargo xtask build --device opta --release --target i686-pc-windows-msvc
+cargo xtask build --device seeedstudio --api 0500 --release
 
 # Loopback (no hardware required)
 cargo xtask build --device loopback
 ```
 
-Output is always `target\<profile>\j2534_<api>_<device>.dll`.
+Output is always `target\i686-pc-windows-msvc\<profile>\j2534_<api>_<device>.dll`.
 
 ```powershell
 # Full option reference
@@ -127,7 +140,7 @@ cargo xtask build --device <name> [--api 0404|0500] [--release] [--target <tripl
 
 ### Direct cargo build
 
-You can still use `cargo build` directly; the output will have the generic name (`j2534_0404.dll`).  This is useful during development or in CI where the device name in the filename doesn't matter.
+You can still use `cargo build` directly; the output will have the generic name (`j2534_0404.dll`).
 
 ```powershell
 cargo build -p j2534-0404 --features device-seeedstudio
@@ -135,11 +148,9 @@ cargo build -p j2534-0404 --features device-opta --release
 cargo build -p j2534-0404 --features device-loopback
 ```
 
-### 32-bit target note
+### 32-bit stdcall decoration note
 
-The J2534 spec requires a 32-bit DLL on Windows so that stdcall (`WINAPI`) calling conventions are correct.  The `extern "system"` annotation in Rust maps to stdcall on 32-bit and cdecl on 64-bit automatically.
-
-On 32-bit Windows the MSVC linker decorates stdcall exports as `_PassThruOpen@8` rather than `PassThruOpen`.  A `.def` file is needed to strip the decoration.  This is not yet wired up — 64-bit builds work correctly for development and testing.
+On 32-bit Windows the MSVC linker decorates stdcall exports as `_PassThruOpen@8` rather than `PassThruOpen`.  A `.def` file is needed to strip the decoration so the DLL loader finds the plain names expected by J2534 clients.  This is not yet wired up — the DLL exports will need a `VENDOR32.DEF` before being registered with real diagnostic software.
 
 ## Adding a new device
 

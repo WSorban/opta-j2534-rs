@@ -128,7 +128,8 @@ impl BuildOpts {
         let mut device  = None::<String>;
         let mut api     = String::from("0404");
         let mut release = false;
-        let mut target  = None::<String>;
+        // Default to the spec-compliant 32-bit target; matches .cargo/config.toml.
+        let mut target  = Some(String::from("i686-pc-windows-msvc"));
 
         let mut i = 0;
         while i < args.len() {

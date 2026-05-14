@@ -1,2 +1,5 @@
+[build]
+target = "i686-pc-windows-msvc"
+
 [alias]
 xtask = "run --package xtask --"
