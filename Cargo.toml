@@ -1,9 +1,6 @@
-[package]
-name = "opta-j2534-rs"
-version = "0.1.0"
-edition = "2024"
-
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
+[workspace]
+resolver = "2"
+members = [
+    "j2534-0404",
+    "j2534-0500",
+]
