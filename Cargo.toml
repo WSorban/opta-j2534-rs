@@ -4,4 +4,11 @@ members = [
     "j2534-core",
     "j2534-0404",
     "j2534-0500",
+    "xtask",
+]
+# xtask is a dev tool; exclude it from `cargo build --workspace`
+default-members = [
+    "j2534-core",
+    "j2534-0404",
+    "j2534-0500",
 ]

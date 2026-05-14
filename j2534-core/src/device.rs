@@ -11,10 +11,11 @@ use crate::types::{Filter, IoctlData, LogicalDescriptor, Msg, ProgrammingTarget,
 
 /// Version-agnostic J2534 device.
 ///
-/// Implementors must be `Send + Sync` so they can be stored behind a
-/// `Mutex<Box<dyn Device>>` shared between the DLL entry point and any
-/// internal worker threads.
-pub trait Device: Send + Sync {
+/// Implementors must be `Send` so they can be moved into a
+/// `Mutex<Box<dyn Device>>`.  `Mutex<T>` is itself `Sync` whenever `T: Send`,
+/// so the global DLL state (`OnceLock<Mutex<Box<dyn Device>>>`) does not
+/// require `Device: Sync`.
+pub trait Device: Send {
     // ------------------------------------------------------------------
     // Core v4.04 / v5.00 methods (14 functions present in both versions)
     // ------------------------------------------------------------------

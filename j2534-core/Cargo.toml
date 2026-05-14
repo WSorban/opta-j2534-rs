@@ -6,8 +6,9 @@ edition = "2024"
 # User-facing device feature flags.
 # Each device pulls in the transport dep(s) it needs via internal markers.
 [features]
-device-loopback = []
-device-opta     = ["dep:rusb", "_transport-usb"]
+device-loopback    = []
+device-opta        = ["dep:rusb", "_transport-usb"]
+device-seeedstudio = ["_transport-serial"]
 
 # Internal transport markers — not intended to be set directly by users.
 # Add a new device feature that sets one of these when it needs that transport.

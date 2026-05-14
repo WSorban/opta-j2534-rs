@@ -15,20 +15,21 @@ Two versions of the spec are in common use:
 
 ## Design
 
-The project is a Cargo workspace with three crates:
+The project is a Cargo workspace with four crates:
 
 ```
 opta-j2534-rs/
-  j2534-core/     shared abstraction layer (Device trait, transports, device impls)
-  j2534-0404/     v04.04 DLL shim  →  delegates to j2534-core
-  j2534-0500/     v05.00 DLL shim  →  delegates to j2534-core
+  j2534-core/   shared abstraction layer (Device trait, transports, device impls)
+  j2534-0404/   v04.04 DLL shim  →  delegates to j2534-core
+  j2534-0500/   v05.00 DLL shim  →  delegates to j2534-core
+  xtask/        build tool  →  compiles and names DLL output per device
 ```
 
 ### Layers
 
 ```
 ┌──────────────────────────────────────┐
-│   j2534-0404.dll / j2534-0500.dll    │  C ABI exported by the OS DLL loader
+│   j2534_0404_<device>.dll            │  C ABI, loaded by diagnostic software
 │   (extern "system" fn PassThru*)     │
 └──────────────┬───────────────────────┘
                │ delegates to
@@ -39,25 +40,26 @@ opta-j2534-rs/
                │ implemented by
 ┌──────────────▼───────────────────────┐
 │   Device implementations             │  one per target device
+│   devices/seeedstudio.rs             │  → serial transport (USB virtual COM)
 │   devices/opta.rs                    │  → USB bulk transport
 │   devices/loopback.rs                │  → in-process echo (no hardware)
 └──────────────┬───────────────────────┘
                │ uses (where applicable)
 ┌──────────────▼───────────────────────┐
 │   Transport trait  (j2534-core)      │  raw byte I/O: write_all / read / flush
-│   backends/usb_bulk.rs               │  USB bulk via rusb
-│   backends/serial.rs                 │  UART / virtual COM via serialport
-│   backends/tcp.rs                    │  TCP via std::net::TcpStream
+│   backends/serial.rs                 │  UART / virtual COM via serialport crate
+│   backends/usb_bulk.rs               │  USB bulk endpoints via rusb
+│   backends/tcp.rs                    │  TCP socket via std::net::TcpStream
 └──────────────────────────────────────┘
 ```
 
 ### Device vs transport
 
-The key design choice is that the **device feature flag selects the target hardware**, not the transport mechanism.  The transport is an implementation detail chosen by the device.
+**Feature flags select the target device, not the transport.**  The transport is an implementation detail chosen by the device driver.
 
-For example, `--features device-opta` compiles in the OPTA device implementation, which internally uses USB bulk transfers.  A hypothetical `--features device-elm327` would compile in an ELM327 implementation that uses a serial transport.  Callers never choose the transport directly.
+For example, `--features device-seeedstudio` compiles in the Seeed Studio CAN analyzer driver, which internally uses a serial transport.  `--features device-opta` compiles in the OPTA board driver, which internally uses USB bulk.  Callers never choose the transport directly.
 
-This makes it straightforward to add support for new hardware: create a new file under `devices/`, implement the `Device` trait, wire up whichever transport(s) that hardware uses, and add a feature flag.
+This makes it straightforward to add support for new hardware: create a file under `devices/`, implement the `Device` trait, wire up whichever transport(s) the hardware uses, and add a feature flag.  The optional dependencies (`rusb`, `serialport`) are pulled in automatically by the device that needs them via internal transport markers in `j2534-core/Cargo.toml`.
 
 ### The `Device` trait
 
@@ -65,101 +67,124 @@ This makes it straightforward to add support for new hardware: create a new file
 
 ### API shim crates
 
-`j2534-0404` and `j2534-0500` are thin `cdylib` crates.  They export the C ABI functions required by each version of the spec, convert between the C structs and the Rust types in `j2534-core`, and delegate all logic to a `Device` implementation held in a global `OnceLock<Mutex<Box<dyn Device>>>`.
+`j2534-0404` and `j2534-0500` are thin `cdylib` crates.  They export the C ABI functions required by each spec version, convert between the C structs and the Rust types in `j2534-core`, and delegate all logic to a `Device` implementation held in a global `OnceLock<Mutex<Box<dyn Device>>>`.
 
 Both shims are kept intentionally thin.  All protocol logic lives in `j2534-core`.
+
+## Supported devices
+
+| Feature flag | Device | Transport | Protocols | Status |
+|---|---|---|---|---|
+| `device-seeedstudio` | Seeed Studio USB-CAN Analyzer (and clones) | Serial / USB CDC | CAN (raw) | Working |
+| `device-opta` | Custom OPTA board (STM32G474) | USB bulk | CAN (planned) | `open()` only |
+| `device-loopback` | In-process loopback | None | All (echo) | Working |
+
+### Seeed Studio USB-CAN Analyzer
+
+Cheap (~$3) USB CAN analyzers sold under many brand names.  They appear as a USB virtual COM port and communicate at 2 Mbit/s using a simple binary framing protocol.
+
+Supported CAN bit rates: 1M, 800K, 500K, 400K, 250K, 200K, 125K, 100K, 50K, 20K, 10K, 5K
+
+**Protocol ID 0x05 (raw CAN) only.**  ISO 15765 (CAN TP) is not supported by the hardware.  A software ISO-TP layer will be added later and will sit above this driver.
+
+Message filtering is implemented in software — up to 8 simultaneous PASS or BLOCK filters per channel.
 
 ## Building
 
 ### Prerequisites
 
 - Rust toolchain via [rustup](https://rustup.rs)
-- For `device-opta` (USB bulk): a working `libusb` installation or the bundled vendored build via `rusb`
+- For `device-opta`: a working libusb installation, or let `rusb` build its bundled vendored copy
 - For 32-bit spec-compliant builds: `rustup target add i686-pc-windows-msvc`
 
-### Development build (current machine architecture)
+### Using the build tool (recommended)
+
+The workspace includes an `xtask` build tool that compiles the DLL and names the output file after the target device.  Use it via the `cargo xtask` alias:
 
 ```powershell
-# Default build — no device selected, DLL returns stub error codes
-cargo build --workspace
+# Debug build — output: target\debug\j2534_0404_seeedstudio.dll
+cargo xtask build --device seeedstudio
 
-# Build for a specific device
-cargo build -p j2534-0404 --features device-opta
+# Release build
+cargo xtask build --device seeedstudio --release
+
+# v05.00 API
+cargo xtask build --device seeedstudio --api 0500
+
+# Spec-compliant 32-bit DLL
+cargo xtask build --device opta --release --target i686-pc-windows-msvc
+
+# Loopback (no hardware required)
+cargo xtask build --device loopback
+```
+
+Output is always `target\<profile>\j2534_<api>_<device>.dll`.
+
+```powershell
+# Full option reference
+cargo xtask build --device <name> [--api 0404|0500] [--release] [--target <triple>]
+```
+
+### Direct cargo build
+
+You can still use `cargo build` directly; the output will have the generic name (`j2534_0404.dll`).  This is useful during development or in CI where the device name in the filename doesn't matter.
+
+```powershell
+cargo build -p j2534-0404 --features device-seeedstudio
+cargo build -p j2534-0404 --features device-opta --release
 cargo build -p j2534-0404 --features device-loopback
 ```
 
-Output: `target\debug\j2534_0404.dll`
-
-### Release build
-
-```powershell
-cargo build --release -p j2534-0404 --features device-opta
-```
-
-Output: `target\release\j2534_0404.dll`
-
-### Spec-compliant 32-bit build
+### 32-bit target note
 
 The J2534 spec requires a 32-bit DLL on Windows so that stdcall (`WINAPI`) calling conventions are correct.  The `extern "system"` annotation in Rust maps to stdcall on 32-bit and cdecl on 64-bit automatically.
 
-```powershell
-cargo build --release -p j2534-0404 --target i686-pc-windows-msvc --features device-opta
-```
-
-Output: `target\i686-pc-windows-msvc\release\j2534_0404.dll`
-
-> **Note:** On 32-bit Windows the linker decorates stdcall exports as `_PassThruOpen@8` rather than `PassThruOpen`.  A `.def` file is needed to strip the decoration so the DLL loader finds the plain names.  This is handled via a `build.rs` + linker argument (not yet wired up).
-
-### Loopback build for CI / testing
-
-```powershell
-cargo build -p j2534-0404 --features device-loopback
-cargo build -p j2534-0500 --features device-loopback
-```
-
-The loopback device requires no hardware and no elevated privileges.  Messages written to a channel are immediately available to read back, making it useful for integration tests that exercise J2534 code paths end-to-end.
+On 32-bit Windows the MSVC linker decorates stdcall exports as `_PassThruOpen@8` rather than `PassThruOpen`.  A `.def` file is needed to strip the decoration.  This is not yet wired up — 64-bit builds work correctly for development and testing.
 
 ## Adding a new device
 
 1. Create `j2534-core/src/devices/my_device.rs` and implement the `Device` trait.
 2. Choose a transport:
-   - USB bulk → use `backends::usb_bulk::UsbBulkTransport`
-   - Serial / CDC → use `backends::serial::SerialTransport`
-   - Network → use `backends::tcp::TcpTransport`
-   - No hardware → implement `Device` directly (like loopback)
-3. Add a feature flag in `j2534-core/Cargo.toml`:
+   - UART / USB CDC → `backends::serial::SerialTransport`
+   - USB bulk → `backends::usb_bulk::UsbBulkTransport`
+   - TCP socket → `backends::tcp::TcpTransport`
+   - No hardware → implement `Device` directly (like `devices/loopback.rs`)
+3. Add a feature flag in `j2534-core/Cargo.toml`, pulling in the appropriate internal transport marker:
    ```toml
-   device-my-device = ["dep:rusb", "_transport-usb"]   # if it needs USB
+   device-my-device = ["_transport-serial"]   # serial
+   device-my-device = ["dep:rusb", "_transport-usb"]   # USB bulk
    ```
-4. Add the module to `j2534-core/src/devices/mod.rs`:
+4. Register the module in `j2534-core/src/devices/mod.rs`:
    ```rust
    #[cfg(feature = "device-my-device")]
    pub mod my_device;
    ```
-5. Forward the feature in `j2534-0404/Cargo.toml` and `j2534-0500/Cargo.toml`:
+5. Forward the feature in both shim crates (`j2534-0404/Cargo.toml`, `j2534-0500/Cargo.toml`):
    ```toml
    device-my-device = ["j2534-core/device-my-device"]
    ```
 
+The new device is then available via `cargo xtask build --device my-device`.
+
 ## Windows registry
 
-To register the DLL so diagnostic software can find it, add the following registry keys.
+To register the DLL so diagnostic software can find it, create the following registry keys.  Use the device-named DLL produced by `cargo xtask build`.
 
 **v04.04:**
 ```
 HKLM\Software\PassThruSupport.04.04\<YourDeviceName>
-  Name    = REG_SZ  "OPTA J2534"
-  FunctionLibrary = REG_SZ  "C:\path\to\j2534_0404.dll"
-  ProtocolsSupported = REG_DWORD  <bitmask of supported protocols>
+  Name               = REG_SZ    "Seeed USB-CAN J2534"
+  FunctionLibrary    = REG_SZ    "C:\path\to\j2534_0404_seeedstudio.dll"
+  ProtocolsSupported = REG_DWORD  0x020  (CAN = bit 5)
 ```
 
 **v05.00:**
 ```
 HKLM\Software\PassThruSupport.05.00\<YourDeviceName>
-  ...same structure...
+  (same structure)
 ```
 
-On 64-bit Windows, 32-bit software reads from `HKLM\Software\WOW6432Node\PassThruSupport.*` automatically via registry redirection.
+On 64-bit Windows, 32-bit diagnostic software reads from `HKLM\Software\WOW6432Node\PassThruSupport.*` automatically via registry redirection — register the 32-bit DLL there.
 
 ## Project status
 
@@ -167,12 +192,14 @@ On 64-bit Windows, 32-bit software reads from `HKLM\Software\WOW6432Node\PassThr
 |-----------|--------|
 | v04.04 API shim | Skeleton — exports all 14 functions |
 | v05.00 API shim | Skeleton — exports all 20 functions |
+| Shim → Device wiring | Not yet implemented |
 | `Device` trait | Complete |
 | `Transport` trait | Complete |
+| Seeed Studio CAN analyzer | Working — raw CAN, software filters |
+| OPTA board (STM32G474) | `open()` connects via USB; channel ops stubbed pending framing protocol |
 | Loopback device | Functional |
-| OPTA USB bulk device | `open()` connects; all channel ops are stubs pending framing protocol |
 | TCP transport | Complete |
 | Serial transport | Complete |
 | USB bulk transport | Complete |
-| Shim → Device wiring | Not yet implemented |
+| Software ISO-TP layer | Not yet implemented |
 | 32-bit DEF file | Not yet implemented |

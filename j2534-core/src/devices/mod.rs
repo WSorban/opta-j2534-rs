@@ -14,3 +14,6 @@ pub mod loopback;
 
 #[cfg(feature = "device-opta")]
 pub mod opta;
+
+#[cfg(feature = "device-seeedstudio")]
+pub mod seeedstudio;

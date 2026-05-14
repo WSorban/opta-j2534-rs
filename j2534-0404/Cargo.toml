@@ -7,8 +7,9 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [features]
-device-loopback = ["j2534-core/device-loopback"]
-device-opta     = ["j2534-core/device-opta"]
+device-loopback    = ["j2534-core/device-loopback"]
+device-opta        = ["j2534-core/device-opta"]
+device-seeedstudio = ["j2534-core/device-seeedstudio"]
 
 [dependencies]
 j2534-core = { path = "../j2534-core" }
