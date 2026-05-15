@@ -138,6 +138,28 @@ Output is always `target\i686-pc-windows-msvc\<profile>\j2534_<api>_<device>.dll
 cargo xtask build --device <name> [--api 0404|0500] [--release] [--target <triple>]
 ```
 
+### Installing (Windows registry)
+
+`cargo xtask install` registers the DLL so diagnostic software can find it.
+Must be run from an **elevated (Administrator) terminal**.
+
+```powershell
+# Register the debug DLL (quick iteration during development)
+cargo xtask install --device seeedstudio
+
+# Register the release DLL
+cargo xtask install --device seeedstudio --release
+
+# Override the registry subkey name or display name
+cargo xtask install --device seeedstudio --key MySeeed --name "My CAN Adapter"
+
+# Remove the registry entry
+cargo xtask uninstall --device seeedstudio
+```
+
+The entry is written to `HKLM\SOFTWARE\WOW6432Node\PassThruSupport.04.04\<key>`
+(via `KEY_WOW64_32KEY`) so 32-bit diagnostic software finds it automatically.
+
 ### Direct cargo build
 
 You can still use `cargo build` directly; the output will have the generic name (`j2534_0404.dll`).
@@ -186,7 +208,7 @@ To register the DLL so diagnostic software can find it, create the following reg
 HKLM\Software\PassThruSupport.04.04\<YourDeviceName>
   Name               = REG_SZ    "Seeed USB-CAN J2534"
   FunctionLibrary    = REG_SZ    "C:\path\to\j2534_0404_seeedstudio.dll"
-  ProtocolsSupported = REG_DWORD  0x020  (CAN = bit 5)
+  ProtocolsSupported = REG_DWORD  0x010  (CAN = bit 4, per SAE J2534-1:2004 §3.5)
 ```
 
 **v05.00:**
@@ -194,6 +216,10 @@ HKLM\Software\PassThruSupport.04.04\<YourDeviceName>
 HKLM\Software\PassThruSupport.05.00\<YourDeviceName>
   (same structure)
 ```
+
+On 64-bit Windows the `xtask install` command writes to `WOW6432Node` automatically
+via `KEY_WOW64_32KEY` so 32-bit diagnostic software finds the 32-bit DLL without
+any extra steps.
 
 On 64-bit Windows, 32-bit diagnostic software reads from `HKLM\Software\WOW6432Node\PassThruSupport.*` automatically via registry redirection — register the 32-bit DLL there.
 

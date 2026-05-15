@@ -13,22 +13,39 @@
 //! cargo xtask build --device <name> [--api <0404|0500>] [--release] [--target <triple>]
 //! ```
 //!
-//! Options:
-//!   --device   Device feature name (required). E.g. `seeedstudio`, `opta`, `loopback`.
-//!   --api      J2534 API version to build. `0404` (default) or `0500`.
-//!   --release  Build in release mode (default: debug).
-//!   --target   Rust target triple (default: host). Use `i686-pc-windows-msvc`
-//!              for a spec-compliant 32-bit DLL.
+//! ## install
 //!
-//! Output: `target/<profile>/j2534_<api>_<device>.dll`  (+ `.pdb` on MSVC)
+//! Registers the DLL in the Windows registry so diagnostic software can find
+//! it.  Must be run as Administrator.  Display name and registry key are
+//! defined statically per device — no extra flags needed.
+//!
+//! ```text
+//! cargo xtask install --device <name> [--api <0404|0500>] [--release] [--target <triple>]
+//! ```
+//!
+//! ## uninstall
+//!
+//! Removes the registry entry created by `install`.
+//!
+//! ```text
+//! cargo xtask uninstall --device <name> [--api <0404|0500>]
+//! ```
+//!
+//! # Options
+//!
+//!   --device   Device feature name (required). E.g. `seeedstudio`, `opta`, `loopback`.
+//!   --api      J2534 API version. `0404` (default) or `0500`.
+//!   --release  Build in release mode (default: debug).
+//!   --target   Rust target triple (default: i686-pc-windows-msvc).
 //!
 //! # Examples
 //!
 //! ```text
-//! cargo xtask build --device seeedstudio
-//! cargo xtask build --device opta --release
-//! cargo xtask build --device opta --api 0500 --release --target i686-pc-windows-msvc
-//! cargo xtask build --device loopback
+//! cargo xtask build     --device seeedstudio
+//! cargo xtask build     --device opta --release
+//! cargo xtask install   --device seeedstudio
+//! cargo xtask install   --device seeedstudio --release
+//! cargo xtask uninstall --device seeedstudio
 //! ```
 
 use std::env;
@@ -40,11 +57,10 @@ fn main() -> ExitCode {
     let task = args.first().map(String::as_str).unwrap_or("help");
 
     match task {
-        "build" => build(&args[1..]),
-        "help" | "--help" | "-h" => {
-            print_help();
-            ExitCode::SUCCESS
-        }
+        "build"     => build(&args[1..]),
+        "install"   => install(&args[1..]),
+        "uninstall" => uninstall(&args[1..]),
+        "help" | "--help" | "-h" => { print_help(); ExitCode::SUCCESS }
         other => {
             eprintln!("error: unknown task `{other}`. Try `cargo xtask help`.");
             ExitCode::FAILURE
@@ -57,17 +73,13 @@ fn main() -> ExitCode {
 fn build(args: &[String]) -> ExitCode {
     let opts = match BuildOpts::parse(args) {
         Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
     };
 
     let pkg     = format!("j2534-{}", opts.api);
     let feature = format!("device-{}", opts.device);
     let profile = if opts.release { "release" } else { "debug" };
 
-    // ── cargo build ───────────────────────────────────────────────────────────
     let mut cmd = cargo();
     cmd.args(["build", "-p", &pkg, "--features", &feature]);
     if opts.release { cmd.arg("--release"); }
@@ -79,32 +91,19 @@ fn build(args: &[String]) -> ExitCode {
         return ExitCode::from(status.code().unwrap_or(1) as u8);
     }
 
-    // ── locate and rename the DLL ─────────────────────────────────────────────
-    let target_dir = workspace_root().join("target");
-
-    // With --target, artifacts land in target/<triple>/<profile>/
-    // Without --target, they land in target/<profile>/
-    let profile_dir = match &opts.target {
-        Some(triple) => target_dir.join(triple).join(profile),
-        None         => target_dir.join(profile),
-    };
-
-    // Cargo converts hyphens to underscores in the lib filename.
-    let src_stem = pkg.replace('-', "_");
-    let src = dll_path(&profile_dir, &src_stem);
+    let (src, dst) = dll_paths(&opts.api, &opts.device, &opts.target, profile);
 
     if !src.exists() {
         eprintln!("error: expected output not found: {}", src.display());
         return ExitCode::FAILURE;
     }
 
-    let dst_stem = format!("{src_stem}_{}", opts.device);
-    let dst = dll_path(&profile_dir, &dst_stem);
-
     std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy failed: {e}"));
     eprintln!("output: {}", dst.display());
 
-    // Copy the .pdb alongside if present (MSVC debug builds).
+    let src_stem = format!("j2534_{}", opts.api.replace('-', "_"));
+    let dst_stem = format!("{src_stem}_{}", opts.device);
+    let profile_dir = dst.parent().unwrap();
     let src_pdb = profile_dir.join(format!("{src_stem}.pdb"));
     if src_pdb.exists() {
         let dst_pdb = profile_dir.join(format!("{dst_stem}.pdb"));
@@ -114,7 +113,311 @@ fn build(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+// ── install task ──────────────────────────────────────────────────────────────
+
+fn install(args: &[String]) -> ExitCode {
+    #[cfg(windows)]
+    if !is_elevated() {
+        let mut full = vec!["install".to_owned()];
+        full.extend_from_slice(args);
+        return relaunch_elevated(&full);
+    }
+
+    let opts = match BuildOpts::parse(args) {
+        Ok(o) => o,
+        Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
+    };
+
+    let meta = match device_meta(&opts.device) {
+        Some(m) => m,
+        None => {
+            eprintln!("error: unknown device `{}` — add it to device_meta()", opts.device);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let profile = if opts.release { "release" } else { "debug" };
+    let (_, dll) = dll_paths(&opts.api, &opts.device, &opts.target, profile);
+
+    if !dll.exists() {
+        eprintln!(
+            "error: DLL not found: {}\n       Run `cargo xtask build --device {}` first.",
+            dll.display(), opts.device
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let dll_abs = std::fs::canonicalize(&dll).unwrap_or(dll);
+    let dll_str = dll_abs.to_str().unwrap();
+    // canonicalize on Windows prepends \\?\ — strip it for registry compatibility.
+    let dll_str = dll_str.strip_prefix(r"\\?\").unwrap_or(dll_str);
+
+    install_platform(&opts.api, meta.key, meta.vendor, meta.name, dll_str, meta.protocols)
+}
+
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = 0isize;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut _ as *mut _,
+            size,
+            &mut size,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+/// Relaunch this binary with the given args under a UAC elevation prompt.
+/// Waits for the elevated process to exit and forwards its exit code.
+#[cfg(windows)]
+fn relaunch_elevated(args: &[String]) -> ExitCode {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC:        u32 = 0x0000_0100;
+    const INFINITE:                u32 = 0xFFFF_FFFF;
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
+    };
+
+    let params: String = args.iter()
+        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let exe_w    = wide(exe.to_str().unwrap_or_default());
+    let params_w = wide(&params);
+    let verb_w   = wide("runas");
+
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize       = std::mem::size_of_val(&info) as u32;
+    info.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb       = verb_w.as_ptr();
+    info.lpFile       = exe_w.as_ptr();
+    info.lpParameters = params_w.as_ptr();
+    info.nShow        = 1; // SW_SHOWNORMAL
+
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 {
+            eprintln!("error: elevation request failed or was cancelled");
+            return ExitCode::FAILURE;
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        ExitCode::from(code as u8)
+    }
+}
+
+#[cfg(windows)]
+fn install_platform(api: &str, key_name: &str, vendor: &str, name: &str, dll: &str, protocols: u32) -> ExitCode {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, KEY_WRITE};
+    use winreg::RegKey;
+
+    let api_ver   = format!("{}.{}", &api[..2], &api[2..]);  // "0404" → "04.04"
+    let root_path = format!(r"SOFTWARE\PassThruSupport.{api_ver}\{key_name}");
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let (key, _) = match hklm.create_subkey_with_flags(&root_path, KEY_WRITE | KEY_WOW64_32KEY) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("error: registry write failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let write = || -> Result<(), std::io::Error> {
+        key.set_value("Vendor",             &vendor)?;
+        key.set_value("Name",               &name)?;
+        key.set_value("FunctionLibrary",    &dll)?;
+        key.set_value("ProtocolsSupported", &protocols)?;
+        for (flag_name, bit) in PROTOCOL_FLAGS {
+            let v: u32 = if protocols & bit != 0 { 1 } else { 0 };
+            key.set_value(*flag_name, &v)?;
+        }
+        Ok(())
+    };
+
+    if let Err(e) = write() {
+        eprintln!("error: failed to set registry values: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    eprintln!("installed: HKLM\\SOFTWARE\\WOW6432Node\\PassThruSupport.{api_ver}\\{key_name}");
+    eprintln!("      dll: {dll}");
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(windows))]
+fn install_platform(_api: &str, _key: &str, _vendor: &str, _name: &str, _dll: &str, _proto: u32) -> ExitCode {
+    eprintln!("error: install is only supported on Windows");
+    ExitCode::FAILURE
+}
+
+// ── uninstall task ────────────────────────────────────────────────────────────
+
+fn uninstall(args: &[String]) -> ExitCode {
+    #[cfg(windows)]
+    if !is_elevated() {
+        let mut full = vec!["uninstall".to_owned()];
+        full.extend_from_slice(args);
+        return relaunch_elevated(&full);
+    }
+
+    let opts = match UninstallOpts::parse(args) {
+        Ok(o) => o,
+        Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
+    };
+
+    let meta = match device_meta(&opts.device) {
+        Some(m) => m,
+        None => {
+            eprintln!("error: unknown device `{}` — add it to device_meta()", opts.device);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    uninstall_platform(&opts.api, meta.key)
+}
+
+#[cfg(windows)]
+fn uninstall_platform(api: &str, key_name: &str) -> ExitCode {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, KEY_WRITE};
+    use winreg::RegKey;
+
+    let api_ver     = format!("{}.{}", &api[..2], &api[2..]);  // "0404" → "04.04"
+    let parent_path = format!(r"SOFTWARE\PassThruSupport.{api_ver}");
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let parent = match hklm.open_subkey_with_flags(&parent_path, KEY_WRITE | KEY_WOW64_32KEY) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: could not open registry key: {e}");
+            eprintln!("       Try running xtask as Administrator.");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match parent.delete_subkey_all(key_name) {
+        Ok(_) => {
+            eprintln!("removed: HKLM\\SOFTWARE\\WOW6432Node\\PassThruSupport.{api_ver}\\{key_name}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}  (key may not exist)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn uninstall_platform(_api: &str, _key: &str) -> ExitCode {
+    eprintln!("error: uninstall is only supported on Windows");
+    ExitCode::FAILURE
+}
+
+// ── device metadata ───────────────────────────────────────────────────────────
+
+/// Static per-device metadata used for registry install.
+struct DeviceMeta {
+    /// Company / manufacturer name  → written as `"Vendor"` registry value.
+    vendor:    &'static str,
+    /// Product name (no vendor prefix) → written as `"Name"` registry value.
+    name:      &'static str,
+    /// Windows registry subkey — machine-friendly slug, no spaces.
+    key:       &'static str,
+    /// `ProtocolsSupported` bitmask (SAE J2534-1:2004 §3.5).
+    protocols: u32,
+}
+
+/// J2534 v04.04 `ProtocolsSupported` bitmask (SAE J2534-1:2004 §3.5, bit N-1 = protocol N).
+const PROTO_J1850VPW:    u32 = 1 << 0;
+const PROTO_J1850PWM:    u32 = 1 << 1;
+const PROTO_ISO9141:     u32 = 1 << 2;
+const PROTO_ISO14230:    u32 = 1 << 3;
+const PROTO_CAN:         u32 = 1 << 4;
+const PROTO_ISO15765:    u32 = 1 << 5;  // unused until SW ISO-TP layer lands
+const PROTO_SCI_A_ENGINE: u32 = 1 << 6;
+const PROTO_SCI_A_TRANS:  u32 = 1 << 7;
+const PROTO_SCI_B_ENGINE: u32 = 1 << 8;
+const PROTO_SCI_B_TRANS:  u32 = 1 << 9;
+const PROTO_ALL_0404:    u32 = 0x03FF;
+
+/// Registry value name → bitmask bit, written as individual DWORD flags.
+const PROTOCOL_FLAGS: &[(&str, u32)] = &[
+    ("J1850VPW",     PROTO_J1850VPW),
+    ("J1850PWM",     PROTO_J1850PWM),
+    ("ISO9141",      PROTO_ISO9141),
+    ("ISO14230",     PROTO_ISO14230),
+    ("CAN",          PROTO_CAN),
+    ("ISO15765",     PROTO_ISO15765),
+    ("SCI_A_ENGINE", PROTO_SCI_A_ENGINE),
+    ("SCI_A_TRANS",  PROTO_SCI_A_TRANS),
+    ("SCI_B_ENGINE", PROTO_SCI_B_ENGINE),
+    ("SCI_B_TRANS",  PROTO_SCI_B_TRANS),
+];
+
+/// Return static metadata for a known device, or `None` for an unrecognised name.
+///
+/// **Add a new entry here when adding a new device.**
+fn device_meta(name: &str) -> Option<DeviceMeta> {
+    match name {
+        "seeedstudio" => Some(DeviceMeta {
+            vendor:    "Seeed Studio",
+            name:      "USB-CAN Analyzer",
+            key:       "Seeed_USB-CAN_Analyzer",
+            protocols: PROTO_CAN | PROTO_ISO15765,
+        }),
+        "opta" => Some(DeviceMeta {
+            vendor:    "Arduino",
+            name:      "OPTA J2534",
+            key:       "Arduino_OPTA_J2534",
+            protocols: PROTO_CAN,
+        }),
+        "loopback" => Some(DeviceMeta {
+            vendor:    "opta-j2534-rs",
+            name:      "Loopback",
+            key:       "J2534_Loopback",
+            protocols: PROTO_ALL_0404,
+        }),
+        _ => None,
+    }
+}
+
+/// Return (generic_dll_path, device_named_dll_path) for the given build config.
+fn dll_paths(api: &str, device: &str, target: &Option<String>, profile: &str) -> (PathBuf, PathBuf) {
+    let target_dir  = workspace_root().join("target");
+    let profile_dir = match target {
+        Some(t) => target_dir.join(t).join(profile),
+        None    => target_dir.join(profile),
+    };
+    let pkg_stem = format!("j2534_{}", api.replace('-', "_"));
+    let src = dll_path(&profile_dir, &pkg_stem);
+    let dst = dll_path(&profile_dir, &format!("{pkg_stem}_{device}"));
+    (src, dst)
+}
 
 struct BuildOpts {
     device:  String,
@@ -128,15 +431,14 @@ impl BuildOpts {
         let mut device  = None::<String>;
         let mut api     = String::from("0404");
         let mut release = false;
-        // Default to the spec-compliant 32-bit target; matches .cargo/config.toml.
         let mut target  = Some(String::from("i686-pc-windows-msvc"));
 
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
-                "--device"  => { i += 1; device  = Some(next(args, i, "--device")?);  }
-                "--api"     => { i += 1; api     = next(args, i, "--api")?;            }
-                "--target"  => { i += 1; target  = Some(next(args, i, "--target")?);  }
+                "--device"  => { i += 1; device  = Some(next(args, i, "--device")?); }
+                "--api"     => { i += 1; api     = next(args, i, "--api")?; }
+                "--target"  => { i += 1; target  = Some(next(args, i, "--target")?); }
                 "--release" => { release = true; }
                 other       => return Err(format!("unknown option `{other}`")),
             }
@@ -144,13 +446,42 @@ impl BuildOpts {
         }
 
         let device = device.ok_or("--device is required")?;
-
-        if api != "0404" && api != "0500" {
-            return Err(format!("--api must be `0404` or `0500`, got `{api}`"));
-        }
-
+        validate_api(&api)?;
         Ok(Self { device, api, release, target })
     }
+}
+
+struct UninstallOpts {
+    device: String,
+    api:    String,
+}
+
+impl UninstallOpts {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut device = None::<String>;
+        let mut api    = String::from("0404");
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--device" => { i += 1; device = Some(next(args, i, "--device")?); }
+                "--api"    => { i += 1; api    = next(args, i, "--api")?; }
+                other      => return Err(format!("unknown option `{other}`")),
+            }
+            i += 1;
+        }
+
+        let device = device.ok_or("--device is required")?;
+        validate_api(&api)?;
+        Ok(Self { device, api })
+    }
+}
+
+fn validate_api(api: &str) -> Result<(), String> {
+    if api != "0404" && api != "0500" {
+        return Err(format!("--api must be `0404` or `0500`, got `{api}`"));
+    }
+    Ok(())
 }
 
 fn next(args: &[String], i: usize, flag: &str) -> Result<String, String> {
@@ -159,7 +490,6 @@ fn next(args: &[String], i: usize, flag: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-/// Returns the platform-appropriate DLL path for a given stem.
 fn dll_path(dir: &Path, stem: &str) -> PathBuf {
     let ext = if cfg!(target_os = "windows") { "dll" }
               else if cfg!(target_os = "macos") { "dylib" }
@@ -175,7 +505,6 @@ fn cargo() -> Command {
 }
 
 fn workspace_root() -> PathBuf {
-    // xtask lives at <workspace_root>/xtask/
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask must be inside the workspace")
@@ -186,16 +515,27 @@ fn print_help() {
     println!("opta-j2534-rs build tool");
     println!();
     println!("USAGE:");
-    println!("    cargo xtask build --device <name> [OPTIONS]");
+    println!("    cargo xtask <command> [OPTIONS]");
+    println!();
+    println!("COMMANDS:");
+    println!("    build      Compile the DLL and embed the device name in the filename");
+    println!("    install    Register the DLL in the Windows registry (requires Admin)");
+    println!("    uninstall  Remove the registry entry (requires Admin)");
+    println!("    help       Show this message");
     println!();
     println!("OPTIONS:");
     println!("    --device <name>     Device to target (seeedstudio | opta | loopback)");
     println!("    --api <ver>         J2534 API version: 0404 (default) or 0500");
-    println!("    --release           Build in release mode");
-    println!("    --target <triple>   Rust target triple (e.g. i686-pc-windows-msvc)");
+    println!("    --release           Build/install in release mode");
+    println!("    --target <triple>   Rust target triple (default: i686-pc-windows-msvc)");
+    println!();
+    println!("    Display name and registry key are defined per-device in device_meta().");
+    println!("    No extra flags are needed for install/uninstall.");
     println!();
     println!("EXAMPLES:");
-    println!("    cargo xtask build --device seeedstudio");
-    println!("    cargo xtask build --device opta --release");
-    println!("    cargo xtask build --device opta --release --target i686-pc-windows-msvc");
+    println!("    cargo xtask build     --device seeedstudio");
+    println!("    cargo xtask build     --device opta --release");
+    println!("    cargo xtask install   --device seeedstudio");
+    println!("    cargo xtask install   --device seeedstudio --release");
+    println!("    cargo xtask uninstall --device seeedstudio");
 }

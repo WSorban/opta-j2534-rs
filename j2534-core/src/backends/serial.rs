@@ -13,7 +13,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use serialport::SerialPort;
+use serialport::{ClearBuffer, SerialPort};
 
 use crate::error::TransportError;
 use crate::transport::Transport;
@@ -37,6 +37,16 @@ impl SerialTransport {
 
     /// Return the port name as reported by the underlying driver.
     pub fn name(&self) -> Option<String> { self.port.name() }
+
+    /// Discard all bytes waiting in the OS RX and TX buffers.
+    pub fn clear(&mut self) -> Result<(), TransportError> {
+        self.port.clear(ClearBuffer::All).map_err(|e| TransportError::Io(std::io::Error::other(e)))
+    }
+
+    /// Discard only the OS RX (receive) buffer.
+    pub fn clear_rx(&mut self) -> Result<(), TransportError> {
+        self.port.clear(ClearBuffer::Input).map_err(|e| TransportError::Io(std::io::Error::other(e)))
+    }
 }
 
 impl Transport for SerialTransport {

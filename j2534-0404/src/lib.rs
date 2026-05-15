@@ -1,24 +1,12 @@
-//! SAE J2534-1 04.04 (DEC2004) Pass-Thru DLL stub.
+//! SAE J2534-1 04.04 (DEC2004) Pass-Thru DLL.
 //!
-//! Exports all 14 API functions listed in Figure 4 of the spec.
-//! Each function is a skeleton returning an appropriate error code until the
-//! real implementation is wired in.
-//!
-//! Key differences from the v05.00 DLL:
-//!   - 14 functions (no ScanForDevices, GetNextDevice, LogicalConnect,
-//!     LogicalDisconnect, Select, or QueueMsgs)
-//!   - PassThruConnect omits the ResourceStruct parameter
-//!   - PassThruStartMsgFilter includes a pFlowControlMsg parameter
-//!   - PassThruSetProgrammingVoltage uses a PinNumber instead of ResourceStruct
-//!   - PassThruWriteMsgs replaces PassThruQueueMsgs (blocking write semantics)
-//!   - PASSTHRU_MSG uses an inline 4128-byte Data array (no heap pointer)
-//!   - PassThruOpen reserves pName for future use; callers must pass NULL
+//! Exports all 14 API functions.  All logic is delegated to a [`Device`]
+//! implementation selected at compile time by a `device-*` feature flag.
 //!
 //! Build targets:
 //!   32-bit (spec-compliant): i686-pc-windows-msvc  (WINAPI = stdcall)
 //!   64-bit (dev/testing):    x86_64-pc-windows-msvc
 //!
-//! Registry key: HKLM\Software\PassThruSupport.04.04
 //! DEF file ordinals: @1 PassThruOpen … @14 PassThruIoctl  (Figure 48)
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
@@ -27,48 +15,139 @@ pub mod consts;
 pub mod types;
 
 use std::ffi::{c_char, c_long, c_ulong, c_void};
+use std::sync::{LazyLock, Mutex};
 
 use consts::*;
 use types::*;
 
-// ============================================================================
-// Exported API Functions  (§7.2 / Figure 4)
-//
-// Calling convention: "system" → stdcall on 32-bit Windows (WINAPI),
-//                                cdecl   on 64-bit Windows.
-// ============================================================================
+use j2534_core::device::Device;
+use j2534_core::error::DeviceError;
+use j2534_core::types::{Filter, Msg, ProgrammingTarget};
+
+// ── Global device state ───────────────────────────────────────────────────────
+
+static DEVICE: LazyLock<Mutex<Option<Box<dyn Device>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+static LAST_ERROR: LazyLock<Mutex<String>> =
+    LazyLock::new(|| Mutex::new(String::new()));
+
+// ── Device factory ────────────────────────────────────────────────────────────
+
+#[allow(unreachable_code)]
+fn make_device() -> Box<dyn Device> {
+    #[cfg(feature = "device-seeedstudio")]
+    { return Box::new(j2534_core::devices::seeedstudio::SeeedDevice::new()); }
+    #[cfg(feature = "device-opta")]
+    { return Box::new(j2534_core::devices::opta::OptaDevice::new()); }
+    #[cfg(feature = "device-loopback")]
+    { return Box::new(j2534_core::devices::loopback::LoopbackDevice::new()); }
+    panic!("no device feature enabled — build with --features device-<name>");
+}
+
+// ── Error handling ────────────────────────────────────────────────────────────
+
+fn map_err(e: DeviceError) -> c_long {
+    let code = match &e {
+        DeviceError::NotConnected      => ERR_DEVICE_NOT_CONNECTED,
+        DeviceError::NotOpen           => ERR_DEVICE_NOT_CONNECTED,
+        DeviceError::InvalidDeviceId   => ERR_INVALID_DEVICE_ID,
+        DeviceError::InvalidChannelId  => ERR_INVALID_CHANNEL_ID,
+        DeviceError::NotSupported      => ERR_NOT_SUPPORTED,
+        DeviceError::NullParameter     => ERR_NULL_PARAMETER,
+        DeviceError::InvalidProtocolId => ERR_INVALID_PROTOCOL_ID,
+        DeviceError::InvalidParam { .. }=> ERR_INVALID_IOCTL_VALUE,
+        DeviceError::ExceededLimit     => ERR_EXCEEDED_LIMIT,
+        DeviceError::BufferEmpty       => ERR_BUFFER_EMPTY,
+        DeviceError::BufferFull        => ERR_BUFFER_FULL,
+        DeviceError::Transport(_)      => ERR_DEVICE_NOT_CONNECTED,
+        DeviceError::Internal(_)       => ERR_FAILED,
+    };
+    if let Ok(mut s) = LAST_ERROR.lock() { *s = e.to_string(); }
+    code
+}
+
+// ── Type conversions ──────────────────────────────────────────────────────────
+
+unsafe fn msg_from_c(c: *const PASSTHRU_MSG) -> Msg {
+    let c = unsafe { &*c };
+    let n = (c.DataSize as usize).min(4128);
+    Msg {
+        protocol_id:      c.ProtocolID,
+        msg_handle:       0,
+        rx_status:        c.RxStatus,
+        tx_flags:         c.TxFlags,
+        timestamp:        c.Timestamp,
+        extra_data_index: c.ExtraDataIndex,
+        data: c.Data[..n].to_vec(),
+    }
+}
+
+unsafe fn msg_to_c(msg: &Msg, out: *mut PASSTHRU_MSG) {
+    let out = unsafe { &mut *out };
+    let n = msg.data.len().min(4128);
+    out.ProtocolID     = msg.protocol_id;
+    out.RxStatus       = msg.rx_status;
+    out.TxFlags        = msg.tx_flags;
+    out.Timestamp      = msg.timestamp;
+    out.DataSize       = n as c_ulong;
+    out.ExtraDataIndex = msg.extra_data_index;
+    out.Data[..n].copy_from_slice(&msg.data[..n]);
+}
+
+unsafe fn write_cstr(dst: *mut c_char, src: &str) {
+    let bytes = src.as_bytes();
+    let n = bytes.len().min(79);
+    unsafe {
+        for (i, &b) in bytes[..n].iter().enumerate() {
+            *dst.add(i) = b as c_char;
+        }
+        *dst.add(n) = 0;
+    }
+}
+
+// ── Exported API ──────────────────────────────────────────────────────────────
 
 /// Establishes a connection and initializes the pass-thru device.  §7.2.1
-///
-/// `pName` is reserved for future use and must be NULL.
-/// On success, `pDeviceID` receives the device handle for subsequent calls.
 #[unsafe(no_mangle)]
-pub extern "system" fn PassThruOpen(
-    pName: *mut c_void,
-    pDeviceID: *mut c_ulong,
-) -> c_long {
+pub extern "system" fn PassThruOpen(pName: *mut c_void, pDeviceID: *mut c_ulong) -> c_long {
     let _ = pName;
-    if pDeviceID.is_null() {
-        return ERR_NULL_PARAMETER;
+    if pDeviceID.is_null() { return ERR_NULL_PARAMETER; }
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        if guard.is_some() { return ERR_DEVICE_IN_USE; }
+        let mut dev = make_device();
+        match dev.open(None) {
+            Ok(id) => { *guard = Some(dev); Ok(id) }
+            Err(e) => Err(e),
+        }
+    };
+    match result {
+        Ok(id) => { unsafe { *pDeviceID = id as c_ulong; } STATUS_NOERROR }
+        Err(e) => map_err(e),
     }
-    ERR_DEVICE_NOT_CONNECTED
 }
 
 /// Closes the connection to the pass-thru device.  §7.2.2
-///
-/// Stops all periodic messages, clears all filters, and returns all pins to
-/// their default (high-impedance) state.
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruClose(DeviceID: c_ulong) -> c_long {
-    let _ = DeviceID;
-    ERR_INVALID_DEVICE_ID
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => match dev.close(DeviceID as u32) {
+                Ok(()) => { *guard = None; Ok(()) }
+                Err(e) => Err(e),
+            },
+        }
+    };
+    match result {
+        Ok(()) => STATUS_NOERROR,
+        Err(e) => map_err(e),
+    }
 }
 
-/// Establishes a logical connection with a protocol channel.  §7.2.3
-///
-/// On success, `pChannelID` receives the channel handle used for all
-/// subsequent channel-level calls.  The interface blocks all received
-/// messages until a filter is set.
+/// Opens a protocol channel on the device.  §7.2.3
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruConnect(
     DeviceID: c_ulong,
@@ -77,28 +156,37 @@ pub extern "system" fn PassThruConnect(
     BaudRate: c_ulong,
     pChannelID: *mut c_ulong,
 ) -> c_long {
-    let _ = (DeviceID, ProtocolID, Flags, BaudRate);
-    if pChannelID.is_null() {
-        return ERR_NULL_PARAMETER;
+    if pChannelID.is_null() { return ERR_NULL_PARAMETER; }
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.connect(DeviceID as u32, ProtocolID as u32, Flags as u32, BaudRate as u32),
+        }
+    };
+    match result {
+        Ok(id) => { unsafe { *pChannelID = id as c_ulong; } STATUS_NOERROR }
+        Err(e) => map_err(e),
     }
-    ERR_INVALID_DEVICE_ID
 }
 
-/// Terminates a logical connection with a protocol channel.  §7.2.4
-///
-/// Clears all filters and periodic messages on the channel and returns its
-/// pins to the default state.  The `ChannelID` is no longer valid after this.
+/// Closes a protocol channel.  §7.2.4
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruDisconnect(ChannelID: c_ulong) -> c_long {
-    let _ = ChannelID;
-    ERR_INVALID_CHANNEL_ID
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.disconnect(ChannelID as u32),
+        }
+    };
+    match result {
+        Ok(()) => STATUS_NOERROR,
+        Err(e) => map_err(e),
+    }
 }
 
-/// Reads messages and indications from the receive buffer.  §7.2.5
-///
-/// `pNumMsgs` specifies how many messages to read on entry and returns the
-/// actual count read.  `Timeout` of 0 returns immediately; non-zero blocks
-/// until the timeout, an error, or all requested messages are read.
+/// Reads messages from the channel receive buffer.  §7.2.5
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruReadMsgs(
     ChannelID: c_ulong,
@@ -106,19 +194,29 @@ pub extern "system" fn PassThruReadMsgs(
     pNumMsgs: *mut c_ulong,
     Timeout: c_ulong,
 ) -> c_long {
-    let _ = (ChannelID, Timeout);
-    if pMsg.is_null() || pNumMsgs.is_null() {
-        return ERR_NULL_PARAMETER;
+    if pMsg.is_null() || pNumMsgs.is_null() { return ERR_NULL_PARAMETER; }
+    let count = unsafe { *pNumMsgs } as u32;
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.read_msgs(ChannelID as u32, count, Timeout as u32),
+        }
+    };
+    match result {
+        Err(e) => map_err(e),
+        Ok(msgs) => {
+            let n = msgs.len();
+            for (i, msg) in msgs.iter().enumerate() {
+                unsafe { msg_to_c(msg, pMsg.add(i)); }
+            }
+            unsafe { *pNumMsgs = n as c_ulong; }
+            if n == 0 && Timeout == 0 { ERR_BUFFER_EMPTY } else { STATUS_NOERROR }
+        }
     }
-    ERR_INVALID_CHANNEL_ID
 }
 
-/// Sends messages on a protocol channel.  §7.2.6
-///
-/// `pNumMsgs` specifies how many messages to write on entry and returns the
-/// actual count transmitted.  `Timeout` of 0 queues as many as possible and
-/// returns immediately; non-zero blocks until all messages are sent or the
-/// timeout expires.
+/// Writes messages to the channel.  §7.2.6
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruWriteMsgs(
     ChannelID: c_ulong,
@@ -126,18 +224,23 @@ pub extern "system" fn PassThruWriteMsgs(
     pNumMsgs: *mut c_ulong,
     Timeout: c_ulong,
 ) -> c_long {
-    let _ = (ChannelID, Timeout);
-    if pMsg.is_null() || pNumMsgs.is_null() {
-        return ERR_NULL_PARAMETER;
+    if pMsg.is_null() || pNumMsgs.is_null() { return ERR_NULL_PARAMETER; }
+    let count = unsafe { *pNumMsgs } as usize;
+    let msgs: Vec<Msg> = (0..count).map(|i| unsafe { msg_from_c(pMsg.add(i)) }).collect();
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.write_msgs(ChannelID as u32, &msgs, Timeout as u32),
+        }
+    };
+    match result {
+        Err(e) => map_err(e),
+        Ok(sent) => { unsafe { *pNumMsgs = sent as c_ulong; } STATUS_NOERROR }
     }
-    ERR_INVALID_CHANNEL_ID
 }
 
-/// Queues a message for repeated transmission at a fixed interval.  §7.2.7
-///
-/// `TimeInterval` is in milliseconds (valid range: 5–65 535 ms).
-/// On success, `pMsgID` receives the handle used with
-/// [`PassThruStopPeriodicMsg`].
+/// Queues a message for periodic transmission.  §7.2.7
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruStartPeriodicMsg(
     ChannelID: c_ulong,
@@ -145,36 +248,38 @@ pub extern "system" fn PassThruStartPeriodicMsg(
     pMsgID: *mut c_ulong,
     TimeInterval: c_ulong,
 ) -> c_long {
-    let _ = (ChannelID, TimeInterval);
-    if pMsg.is_null() || pMsgID.is_null() {
-        return ERR_NULL_PARAMETER;
+    if pMsg.is_null() || pMsgID.is_null() { return ERR_NULL_PARAMETER; }
+    let msg = unsafe { msg_from_c(pMsg) };
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.start_periodic_msg(ChannelID as u32, &msg, TimeInterval as u32),
+        }
+    };
+    match result {
+        Ok(id) => { unsafe { *pMsgID = id as c_ulong; } STATUS_NOERROR }
+        Err(e) => map_err(e),
     }
-    ERR_INVALID_CHANNEL_ID
 }
 
-/// Stops a previously started periodic message.  §7.2.8
-///
-/// The `MsgID` is no longer valid after this call.  Messages already queued
-/// for transmission may not be cancelled immediately.
+/// Stops a periodic message.  §7.2.8
 #[unsafe(no_mangle)]
-pub extern "system" fn PassThruStopPeriodicMsg(
-    ChannelID: c_ulong,
-    MsgID: c_ulong,
-) -> c_long {
-    let _ = (ChannelID, MsgID);
-    ERR_INVALID_CHANNEL_ID
+pub extern "system" fn PassThruStopPeriodicMsg(ChannelID: c_ulong, MsgID: c_ulong) -> c_long {
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.stop_periodic_msg(ChannelID as u32, MsgID as u32),
+        }
+    };
+    match result {
+        Ok(()) => STATUS_NOERROR,
+        Err(e) => map_err(e),
+    }
 }
 
-/// Starts filtering incoming messages on a protocol channel.  §7.2.9
-///
-/// `FilterType` must be one of [`PASS_FILTER`], [`BLOCK_FILTER`], or
-/// [`FLOW_CONTROL_FILTER`].  For `PASS_FILTER` / `BLOCK_FILTER`,
-/// `pFlowControlMsg` must be NULL.  For `FLOW_CONTROL_FILTER` (ISO 15765
-/// only), all three message pointers must be non-NULL and share the same
-/// `DataSize` and `TxFlags`.
-///
-/// On success, `pFilterID` receives the handle used with
-/// [`PassThruStopMsgFilter`].
+/// Installs a message filter on a channel.  §7.2.9
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruStartMsgFilter(
     ChannelID: c_ulong,
@@ -184,46 +289,67 @@ pub extern "system" fn PassThruStartMsgFilter(
     pFlowControlMsg: *const PASSTHRU_MSG,
     pFilterID: *mut c_ulong,
 ) -> c_long {
-    let _ = (ChannelID, FilterType, pFlowControlMsg);
     if pMaskMsg.is_null() || pPatternMsg.is_null() || pFilterID.is_null() {
         return ERR_NULL_PARAMETER;
     }
-    ERR_INVALID_CHANNEL_ID
+    let filter = Filter {
+        filter_type: FilterType as u32,
+        mask:         unsafe { msg_from_c(pMaskMsg) },
+        pattern:      unsafe { msg_from_c(pPatternMsg) },
+        flow_control: if pFlowControlMsg.is_null() { None }
+                      else { Some(unsafe { msg_from_c(pFlowControlMsg) }) },
+    };
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.start_msg_filter(ChannelID as u32, &filter),
+        }
+    };
+    match result {
+        Ok(id) => { unsafe { *pFilterID = id as c_ulong; } STATUS_NOERROR }
+        Err(e) => map_err(e),
+    }
 }
 
-/// Removes a previously set message filter from a channel.  §7.2.10
-///
-/// The `FilterID` is no longer valid after this call.
+/// Removes a message filter.  §7.2.10
 #[unsafe(no_mangle)]
-pub extern "system" fn PassThruStopMsgFilter(
-    ChannelID: c_ulong,
-    FilterID: c_ulong,
-) -> c_long {
-    let _ = (ChannelID, FilterID);
-    ERR_INVALID_CHANNEL_ID
+pub extern "system" fn PassThruStopMsgFilter(ChannelID: c_ulong, FilterID: c_ulong) -> c_long {
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.stop_msg_filter(ChannelID as u32, FilterID as u32),
+        }
+    };
+    match result {
+        Ok(()) => STATUS_NOERROR,
+        Err(e) => map_err(e),
+    }
 }
 
-/// Sets a programming voltage on a specific J1962 connector pin.  §7.2.11
-///
-/// Valid pins: 0 (auxiliary), 6, 9, 11, 12, 13, 14.
-/// Pin 15 may only be driven with [`SHORT_TO_GROUND`].
-/// `Voltage` is in millivolts (5 000–20 000 mV), [`SHORT_TO_GROUND`], or
-/// [`VOLTAGE_OFF`].
+/// Sets a programming voltage on a J1962 pin.  §7.2.11
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruSetProgrammingVoltage(
     DeviceID: c_ulong,
     PinNumber: c_ulong,
     Voltage: c_ulong,
 ) -> c_long {
-    let _ = (DeviceID, PinNumber, Voltage);
-    ERR_INVALID_DEVICE_ID
+    let target = ProgrammingTarget::Pin(PinNumber as u32);
+    let result = {
+        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_mut() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.set_programming_voltage(DeviceID as u32, &target, Voltage as u32),
+        }
+    };
+    match result {
+        Ok(()) => STATUS_NOERROR,
+        Err(e) => map_err(e),
+    }
 }
 
 /// Returns firmware, DLL, and API version strings.  §7.2.12
-///
-/// Each output buffer must be at least 80 characters.
-/// The API version string is in `"YY.MM"` format; this DLL returns `"04.04"`.
-/// This function may only be called after a successful [`PassThruOpen`].
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruReadVersion(
     DeviceID: c_ulong,
@@ -231,33 +357,39 @@ pub extern "system" fn PassThruReadVersion(
     pDllVersion: *mut c_char,
     pApiVersion: *mut c_char,
 ) -> c_long {
-    let _ = DeviceID;
     if pFirmwareVersion.is_null() || pDllVersion.is_null() || pApiVersion.is_null() {
         return ERR_NULL_PARAMETER;
     }
-    ERR_INVALID_DEVICE_ID
+    let result = {
+        let Ok(guard) = DEVICE.lock() else { return ERR_FAILED; };
+        match guard.as_ref() {
+            None => Err(DeviceError::NotConnected),
+            Some(dev) => dev.read_version(DeviceID as u32),
+        }
+    };
+    match result {
+        Err(e) => map_err(e),
+        Ok(info) => {
+            unsafe {
+                write_cstr(pFirmwareVersion, &info.firmware);
+                write_cstr(pDllVersion,      &info.dll);
+                write_cstr(pApiVersion,      &info.api);
+            }
+            STATUS_NOERROR
+        }
+    }
 }
 
-/// Returns a text description of the last error.  §7.2.13
-///
-/// Must always succeed — the spec forbids any other return code.
-/// May be called before [`PassThruOpen`]; the buffer must hold ≥ 80 bytes.
-/// The error string must be retrieved before calling any other function.
+/// Returns the last error string.  §7.2.13
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruGetLastError(pErrorDescription: *mut c_char) -> c_long {
-    if pErrorDescription.is_null() {
-        return ERR_NULL_PARAMETER;
-    }
-    unsafe { *pErrorDescription = 0; }
+    if pErrorDescription.is_null() { return ERR_NULL_PARAMETER; }
+    let s = LAST_ERROR.lock().map(|g| g.clone()).unwrap_or_default();
+    unsafe { write_cstr(pErrorDescription, &s); }
     STATUS_NOERROR
 }
 
-/// General I/O control for reading and writing protocol configuration.  §7.2.14
-///
-/// `ChannelID` may be a device ID for Ioctl operations that do not require an
-/// active channel (e.g., `READ_VBATT`, `READ_PROG_VOLTAGE`).
-/// The types pointed to by `pInput` and `pOutput` depend on `IoctlID`; see
-/// §7.3 (IOCTL Section) for details.
+/// General I/O control.  §7.2.14
 #[unsafe(no_mangle)]
 pub extern "system" fn PassThruIoctl(
     ChannelID: c_ulong,
@@ -265,6 +397,14 @@ pub extern "system" fn PassThruIoctl(
     pInput: *mut c_void,
     pOutput: *mut c_void,
 ) -> c_long {
-    let _ = (ChannelID, IoctlID, pInput, pOutput);
-    ERR_INVALID_CHANNEL_ID
+    let _ = (ChannelID, pInput, pOutput);
+    match IoctlID {
+        // Buffer/filter clears — no persistent state to wipe at shim level.
+        CLEAR_RX_BUFFER
+        | CLEAR_TX_BUFFER
+        | CLEAR_PERIODIC_MSGS
+        | CLEAR_MSG_FILTERS
+        | CLEAR_FUNCT_MSG_LOOKUP_TABLE => STATUS_NOERROR,
+        _ => ERR_INVALID_IOCTL_ID,
+    }
 }

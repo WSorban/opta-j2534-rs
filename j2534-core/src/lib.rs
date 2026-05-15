@@ -28,5 +28,6 @@ pub mod device;
 pub mod devices;
 pub mod discover;
 pub mod error;
+pub mod isotp;
 pub mod transport;
 pub mod types;
