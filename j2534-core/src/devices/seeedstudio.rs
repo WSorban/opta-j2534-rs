@@ -57,29 +57,15 @@
 //! For ISO 15765 the payload is the fully-reassembled UDS body; the ISO-TP
 //! framing (PCI bytes, FC frames) is handled transparently by this driver.
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::backends::serial::SerialTransport;
 use crate::device::Device;
-use crate::error::{DeviceError, TransportError};
+use crate::error::DeviceError;
 use crate::isotp::{IsoTpLayer, RawCan};
 use crate::transport::Transport;
 use crate::types::{Filter, IoctlData, Msg, ProgrammingTarget, VersionInfo};
-
-fn debug_log(msg: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("C:\\Users\\Ryan\\j2534_debug.log")
-    {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let _ = writeln!(f, "[{}] {}", now, msg);
-    }
-}
 
 // ── J2534 constants ───────────────────────────────────────────────────────────
 
@@ -97,10 +83,9 @@ const FLOW_CONTROL_FILTER: u32 = 0x00000003;
 // ── Seeed serial protocol constants ──────────────────────────────────────────
 
 const SERIAL_BAUD: u32 = 2_000_000;
-/// Per-read() call timeout. Short so idle polls return quickly.
-const SERIAL_TIMEOUT: Duration = Duration::from_millis(5);
-/// Max time to wait for all bytes of a frame after the start byte is seen.
-const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
+/// Timeout for each read() call in the reader thread, and the max wait in
+/// recv_can_frame before returning None to the caller.
+const SERIAL_TIMEOUT: Duration = Duration::from_millis(100);
 const FRAME_START: u8 = 0xAA;
 const CTRL_MARKER: u8 = 0x55;
 const CMD_INIT: u8 = 0x12;
@@ -196,28 +181,43 @@ struct Channel {
     kind:      ChannelKind,
 }
 
-// ── Transport helpers (free functions) ────────────────────────────────────────
+// ── Internal receive buffer ───────────────────────────────────────────────────
 
-/// Read `buf.len()` bytes exactly, retrying on serial timeouts until `FRAME_TIMEOUT`.
+/// Owned ring-style buffer for serial receive data.
 ///
-/// `Ok(0)` and `TransportError::Timeout` mean "no data yet" — we retry rather
-/// than giving up, because frame bytes can arrive across multiple USB transfers.
-/// A real I/O error is propagated immediately.
-fn read_exact(t: &mut SerialTransport, buf: &mut [u8]) -> Result<(), DeviceError> {
-    let deadline = Instant::now() + FRAME_TIMEOUT;
-    let mut pos = 0;
-    while pos < buf.len() {
-        if Instant::now() >= deadline {
-            return Err(DeviceError::NotConnected);
-        }
-        match t.read(&mut buf[pos..]) {
-            Ok(0) | Err(TransportError::Timeout) => {} // no data yet — retry
-            Err(e) => return Err(DeviceError::Transport(e)),
-            Ok(n)  => pos += n,
+/// `pos` is the cursor of the next unconsumed byte.  `peek(offset)` reads
+/// without advancing the cursor; `skip(n)` / `skip(frame_len)` advances it.
+/// Failed frame parses call `skip(1)` so a false `0xAA` never throws away
+/// real frame bytes that follow it.
+struct RxBuf {
+    data: Vec<u8>,
+    pos:  usize,
+}
+
+impl RxBuf {
+    fn new() -> Self { Self { data: Vec::with_capacity(512), pos: 0 } }
+    fn clear(&mut self) { self.data.clear(); self.pos = 0; }
+    fn available(&self) -> usize { self.data.len() - self.pos }
+    fn peek(&self, offset: usize) -> u8 { self.data[self.pos + offset] }
+
+    fn skip(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.data.len());
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        if self.pos > 1024 { self.compact(); }
+        self.data.extend_from_slice(bytes);
+    }
+
+    fn compact(&mut self) {
+        if self.pos > 0 {
+            self.data.drain(..self.pos);
+            self.pos = 0;
         }
     }
-    Ok(())
 }
+
+// ── Transport helpers (free functions) ────────────────────────────────────────
 
 /// Send one CAN frame to the Seeed device.
 ///
@@ -270,156 +270,141 @@ fn send_can_frame(t: &mut SerialTransport, msg: &Msg, fixed_frames: bool) -> Res
         t.write_all(&frame)?;
     }
     t.flush()?;
-    std::thread::sleep(Duration::from_micros(500));
+    // std::thread::sleep(Duration::from_millis(20));
     Ok(())
 }
 
-/// Parse the body of a Seeed frame after the 0xAA start byte has been consumed.
+/// Try to parse one complete CAN frame from `buf`, blocking briefly on the
+/// reader-thread channel when the buffer doesn't contain a complete frame.
 ///
-/// Returns `Err` on any read failure or framing error; the caller maps this to
-/// `Ok(None)` so the receive loop can resync rather than aborting the session.
+/// Returns `Ok(Some(msg))` as soon as a valid frame is parsed.
+/// Returns `Ok(None)` only after a full `SERIAL_TIMEOUT` with no new data —
+/// the caller should loop and call again (checking its own deadline).
 ///
-/// `fixed_frames = true`: expects the fixed 20-byte protocol — byte 1 is always
-/// `0x55`, byte 2 (TYPE) identifies CAN data (`0x01`) vs control response (skip).
-///
-/// `fixed_frames = false`: byte 1 is either `0x55` (control, skip) or `≥ 0xC0`
-/// (variable-length CAN data frame).
-fn recv_frame_body(t: &mut SerialTransport, fixed_frames: bool) -> Result<Option<Msg>, DeviceError> {
-    let mut b = [0u8; 1];
+/// Frame type is auto-detected from byte 1 (`0x55` → fixed 20-byte;
+/// `≥ 0xC0` → variable-length).
+fn recv_can_frame(
+    buf: &mut RxBuf,
+    rx:  &mpsc::Receiver<Vec<u8>>,
+    _fixed_frames: bool,
+) -> Result<Option<Msg>, DeviceError> {
+    // Drain any chunks already queued by the reader thread (non-blocking).
+    while let Ok(chunk) = rx.try_recv() { buf.extend(&chunk); }
 
-    // Read byte 1 (the byte immediately after 0xAA) — retry on timeout.
-    read_exact(t, &mut b)?;
-
-    if b[0] == CTRL_MARKER {
-        if fixed_frames {
-            // Fixed 20-byte protocol: [AA][55][TYPE][17 bytes].
-            // Read TYPE byte to distinguish CAN data (0x01) from control response.
-            let mut type_buf = [0u8; 1];
-            read_exact(t, &mut type_buf)?;
-            if type_buf[0] != 0x01 {
-                // Control response — skip remaining 17 bytes and return.
-                let mut rest = [0u8; 17];
-                read_exact(t, &mut rest)?;
-                return Ok(None);
+    'outer: loop {
+        // Scan the buffer for a complete, valid frame.
+        'scan: loop {
+            // Advance past any byte that can't start a frame.
+            while buf.available() > 0 && buf.peek(0) != FRAME_START {
+                buf.skip(1);
             }
-            // CAN data frame — bytes 3-19 (17 bytes):
-            //   [3] frame_type  [4] frame_format  [5..8] id LE
-            //   [9] dlc  [10..17] data8  [18] reserve  [19] crc
-            let mut buf = [0u8; 17];
-            read_exact(t, &mut buf)?;
-            // CRC = sum(bytes[2..=18]) & 0xFF where byte 2 = TYPE (0x01).
-            // A bad frame alignment will almost never produce a matching CRC.
-            let expected_crc = (0x01u16 + buf[..16].iter().map(|&b| b as u16).sum::<u16>()) as u8;
-            if expected_crc != buf[16] { return Ok(None); }
-            let frame_type   = buf[0];
-            let frame_format = buf[1];
-            let arb_id       = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
-            let dlc          = (buf[6] as usize).min(8);
-            let data8        = &buf[7..15];
+            // Need at least 2 bytes to identify frame type.
+            if buf.available() < 2 { break 'scan; }
 
-            let ext_id = frame_type == FRAME_TYPE_EXT;
-            let rtr    = frame_format == 0x02;
+            let byte1 = buf.peek(1);
 
-            let mut data = Vec::with_capacity(4 + dlc);
-            data.extend_from_slice(&arb_id.to_be_bytes());
-            data.extend_from_slice(&data8[..dlc]);
+            if byte1 == CTRL_MARKER {
+                // Fixed 20-byte frame: [AA][55][TYPE][frame_type][frame_fmt]
+                //                      [id 4B LE][dlc][data 8B][00][crc]
+                if buf.available() < CTRL_LEN { break 'scan; }
 
-            let mut rx_status = 0u32;
-            if ext_id { rx_status |= CAN_29BIT_ID; }
-            if rtr    { rx_status |= 0x0020; }
+                let crc: u8 = (2..19).fold(0u8, |a, i| a.wrapping_add(buf.peek(i)));
+                if crc != buf.peek(19) { buf.skip(1); continue 'scan; }
 
-            return Ok(Some(Msg {
-                protocol_id:      PROTOCOL_CAN,
-                msg_handle:       0,
-                rx_status,
-                tx_flags:         0,
-                timestamp:        0,
-                extra_data_index: (4 + dlc) as u32,
-                data,
-            }));
-        } else {
-            // Variable-length protocol: this is a 20-byte control response.
-            // Skip the remaining 18 bytes (bytes 2-19) and return.
-            let mut rest = [0u8; CTRL_LEN - 2];
-            read_exact(t, &mut rest)?;
-            return Ok(None);
+                if buf.peek(2) != 0x01 {
+                    buf.skip(CTRL_LEN); // control/config response — discard
+                    continue 'scan;
+                }
+
+                let frame_type   = buf.peek(3);
+                let frame_format = buf.peek(4);
+                let arb_id = u32::from_le_bytes([
+                    buf.peek(5), buf.peek(6), buf.peek(7), buf.peek(8),
+                ]);
+                let dlc = (buf.peek(9) as usize).min(8);
+                let mut data8 = [0u8; 8];
+                for i in 0..8 { data8[i] = buf.peek(10 + i); }
+                buf.skip(CTRL_LEN);
+
+                let ext_id = frame_type == FRAME_TYPE_EXT;
+                let rtr    = frame_format == 0x02;
+                let mut rx_status = 0u32;
+                if ext_id { rx_status |= CAN_29BIT_ID; }
+                if rtr    { rx_status |= 0x0020; }
+                let mut data = Vec::with_capacity(4 + dlc);
+                data.extend_from_slice(&arb_id.to_be_bytes());
+                data.extend_from_slice(&data8[..dlc]);
+                return Ok(Some(Msg {
+                    protocol_id:      PROTOCOL_CAN,
+                    rx_status,
+                    extra_data_index: (4 + dlc) as u32,
+                    data,
+                    ..Default::default()
+                }));
+
+            } else if byte1 >= CAN_BASE {
+                // Variable-length: [AA][type ≥ 0xC0][id 2 or 4B LE][data 0–8B][55]
+                let dlc      = (byte1 & 0x0F) as usize;
+                let ext_id   = (byte1 & TYPE_EXT) != 0;
+                let rtr      = (byte1 & TYPE_RTR) != 0;
+                let id_len   = if ext_id { 4 } else { 2 };
+                let data_len = if rtr { 0 } else { dlc.min(8) };
+                let frame_len = 2 + id_len + data_len + 1;
+
+                if buf.available() < frame_len { break 'scan; }
+                if buf.peek(frame_len - 1) != CTRL_MARKER { buf.skip(1); continue 'scan; }
+
+                let arb_id: u32 = if ext_id {
+                    u32::from_le_bytes([buf.peek(2), buf.peek(3), buf.peek(4), buf.peek(5)])
+                } else {
+                    u16::from_le_bytes([buf.peek(2), buf.peek(3)]) as u32
+                };
+                let data_start = 2 + id_len;
+                let mut data = Vec::with_capacity(4 + data_len);
+                data.extend_from_slice(&arb_id.to_be_bytes());
+                for i in 0..data_len { data.push(buf.peek(data_start + i)); }
+                buf.skip(frame_len);
+
+                let mut rx_status = 0u32;
+                if ext_id { rx_status |= CAN_29BIT_ID; }
+                if rtr    { rx_status |= 0x0020; }
+                return Ok(Some(Msg {
+                    protocol_id:      PROTOCOL_CAN,
+                    rx_status,
+                    extra_data_index: (4 + data_len) as u32,
+                    data,
+                    ..Default::default()
+                }));
+
+            } else {
+                buf.skip(1);
+            }
+        }
+
+        // 'scan broke without finding a complete frame — wait for more data.
+        // If the channel delivers bytes within SERIAL_TIMEOUT we loop back and
+        // retry; if it times out we return None so the caller can check its own
+        // deadline and decide whether to call us again.
+        match rx.recv_timeout(SERIAL_TIMEOUT) {
+            Ok(chunk) => {
+                buf.extend(&chunk);
+                while let Ok(c) = rx.try_recv() { buf.extend(&c); }
+                // retry 'scan with the newly-arrived data
+            }
+            Err(_) => break 'outer,
         }
     }
 
-    // Variable-length CAN data frame: byte 1 must be ≥ 0xC0.
-    if b[0] < CAN_BASE { return Ok(None); }
-
-    let type_byte = b[0];
-    let dlc    = (type_byte & 0x0F) as usize;
-    let dlc    = dlc.min(8);
-    let rtr    = (type_byte & TYPE_RTR) != 0;
-    let ext_id = (type_byte & TYPE_EXT) != 0;
-
-    let arb_id: u32 = if ext_id {
-        let mut id = [0u8; 4];
-        read_exact(t, &mut id)?;
-        u32::from_le_bytes(id)
-    } else {
-        let mut id = [0u8; 2];
-        read_exact(t, &mut id)?;
-        u16::from_le_bytes(id) as u32
-    };
-
-    let mut buf = vec![0u8; dlc];
-    if dlc > 0 && !rtr { read_exact(t, &mut buf)?; }
-    read_exact(t, &mut b)?;
-    if b[0] != CTRL_MARKER { return Ok(None); } // end byte must be 0x55
-
-    let mut data = Vec::with_capacity(4 + dlc);
-    data.extend_from_slice(&arb_id.to_be_bytes());
-    data.extend_from_slice(&buf);
-
-    let mut rx_status = 0u32;
-    if ext_id { rx_status |= CAN_29BIT_ID; }
-    if rtr    { rx_status |= 0x0020; }
-
-    Ok(Some(Msg {
-        protocol_id:      PROTOCOL_CAN,
-        msg_handle:       0,
-        rx_status,
-        tx_flags:         0,
-        timestamp:        0,
-        extra_data_index: (4 + dlc) as u32,
-        data,
-    }))
-}
-
-/// Try to read one CAN frame from the wire.
-///
-/// Returns `Ok(None)` when there is nothing to read yet (normal when idle).
-/// Framing errors after the start byte are also `Ok(None)` — they do NOT
-/// abort the caller's receive loop; the partial bytes are left in the serial
-/// buffer and will be skipped naturally on the next call (they won't look
-/// like a valid `0xAA` start byte).
-///
-/// Only genuine transport I/O errors (not timeout) on the very first byte
-/// are returned as `Err`, indicating a lost connection.
-fn recv_can_frame(t: &mut SerialTransport, fixed_frames: bool) -> Result<Option<Msg>, DeviceError> {
-    let mut b = [0u8; 1];
-    match t.read(&mut b) {
-        Err(TransportError::Timeout) | Ok(0) => return Ok(None),
-        Err(e)                               => return Err(DeviceError::Transport(e)),
-        Ok(_)                                => {}
-    }
-    if b[0] != FRAME_START { return Ok(None); }
-
-    // Any framing error after 0xAA → Ok(None), not Err.
-    match recv_frame_body(t, fixed_frames) {
-        Ok(msg) => Ok(msg),
-        Err(_)  => Ok(None),
-    }
+    Ok(None)
 }
 
 // ── SeeedRawCan adapter ───────────────────────────────────────────────────────
 
-/// Wraps a [`SerialTransport`] to implement [`RawCan`] for use with [`IsoTpLayer`].
+/// Wraps transport + reader channel to implement [`RawCan`] for [`IsoTpLayer`].
 struct SeeedRawCan<'a> {
     transport:    &'a mut SerialTransport,
+    rx_buf:       &'a mut RxBuf,
+    rx_chan:       &'a mpsc::Receiver<Vec<u8>>,
     fixed_frames: bool,
 }
 
@@ -428,7 +413,7 @@ impl RawCan for SeeedRawCan<'_> {
         send_can_frame(self.transport, msg, self.fixed_frames)
     }
     fn recv(&mut self) -> Result<Option<Msg>, DeviceError> {
-        recv_can_frame(self.transport, self.fixed_frames)
+        recv_can_frame(self.rx_buf, self.rx_chan, self.fixed_frames)
     }
 }
 
@@ -448,6 +433,9 @@ pub struct SeeedDevice {
     /// When `false` (default), uses the variable-length protocol:
     /// `[AA][type][id 2 or 4B LE][data 0–8B][55]`.
     pub fixed_frames: bool,
+    rx_buf:       RxBuf,
+    rx_chan:       Option<mpsc::Receiver<Vec<u8>>>,
+    rx_thread:     Option<std::thread::JoinHandle<()>>,
 }
 
 impl SeeedDevice {
@@ -458,6 +446,9 @@ impl SeeedDevice {
             channel:      None,
             last_error:   String::new(),
             fixed_frames: false,
+            rx_buf:       RxBuf::new(),
+            rx_chan:       None,
+            rx_thread:     None,
         }
     }
 
@@ -468,6 +459,9 @@ impl SeeedDevice {
             channel:      None,
             last_error:   String::new(),
             fixed_frames: false,
+            rx_buf:       RxBuf::new(),
+            rx_chan:       None,
+            rx_thread:     None,
         }
     }
 
@@ -502,14 +496,8 @@ impl SeeedDevice {
         f[14] = 0x01;
         let crc: u8 = f[2..19].iter().fold(0u8, |a, &b| a.wrapping_add(b));
         f[19] = crc;
-        debug_log(&format!(
-            "send_init: baud={:#04x} ext_id={} op={:#04x} crc={:#04x}",
-            baud_code, ext_id, op, crc
-        ));
-        debug_log(&format!("send_init bytes: {:02X?}", &f[..]));
         t.write_all(&f)?;
         t.flush()?;
-        debug_log("send_init: write+flush ok");
         std::thread::sleep(Duration::from_millis(100));
         Ok(())
     }
@@ -533,16 +521,20 @@ impl Device for SeeedDevice {
             crate::discover::select_port(&ports)?
         };
         self.port_name = port.clone();
-        debug_log(&format!("open: opening port {} at {} baud", port, SERIAL_BAUD));
         let t = SerialTransport::open(&port, SERIAL_BAUD, SERIAL_TIMEOUT)?;
+        let (rx, handle) = t.spawn_reader().map_err(DeviceError::Transport)?;
         self.transport = Some(t);
-        debug_log("open: port opened ok");
+        self.rx_chan    = Some(rx);
+        self.rx_thread  = Some(handle);
         Ok(DEVICE_ID)
     }
 
     fn close(&mut self, device_id: u32) -> Result<(), DeviceError> {
         if device_id != DEVICE_ID { return Err(DeviceError::InvalidDeviceId); }
-        self.channel   = None;
+        self.channel = None;
+        // Drop the receiver to signal the reader thread to exit, then join it.
+        drop(self.rx_chan.take());
+        if let Some(h) = self.rx_thread.take() { let _ = h.join(); }
         self.transport = None;
         Ok(())
     }
@@ -568,16 +560,9 @@ impl Device for SeeedDevice {
         })?;
         let ext_id = (flags & CAN_29BIT_ID) != 0;
 
-        debug_log(&format!(
-            "connect: protocol={:#x} flags={:#010x} baud_rate={} baud_code={:#04x} ext_id={}",
-            protocol_id, flags, baud_rate, baud_code, ext_id
-        ));
-
-        // Purge any stale bytes that arrived before or during the previous
-        // session so they don't corrupt the first frame we try to receive.
-        if let Some(t) = self.transport.as_mut() {
-            let _ = t.clear(); // non-fatal if unsupported
-        }
+        // Discard any bytes queued by the reader thread from before this session.
+        if let Some(rx) = &self.rx_chan { while rx.try_recv().is_ok() {} }
+        self.rx_buf.clear();
 
         self.send_init(baud_code, ext_id, 0, 0, OP_NORMAL)?;
 
@@ -609,14 +594,15 @@ impl Device for SeeedDevice {
             return Err(DeviceError::InvalidChannelId);
         }
 
-        // Split borrow: transport and channel are separate fields of SeeedDevice.
         let fixed_frames = self.fixed_frames;
         let transport    = self.transport.as_mut().ok_or(DeviceError::NotConnected)?;
+        let rx_buf       = &mut self.rx_buf;
+        let rx_chan       = self.rx_chan.as_ref().ok_or(DeviceError::NotConnected)?;
         let ch           = self.channel.as_mut().unwrap();
 
         match &mut ch.kind {
             ChannelKind::IsoTp(layer) => {
-                let mut raw = SeeedRawCan { transport, fixed_frames };
+                let mut raw = SeeedRawCan { transport, rx_buf, rx_chan, fixed_frames };
                 layer.recv_msgs(count, timeout_ms, &mut raw)
             }
             ChannelKind::Can { filters, .. } => {
@@ -633,7 +619,7 @@ impl Device for SeeedDevice {
                     if msgs.len() >= count as usize { break; }
                     if let Some(d) = deadline { if Instant::now() >= d { break; } }
 
-                    match recv_can_frame(transport, fixed_frames)? {
+                    match recv_can_frame(rx_buf, rx_chan, fixed_frames)? {
                         None => { if deadline.is_none() { break; } }
                         Some(msg) => {
                             let arb_id = u32::from_be_bytes([
@@ -646,9 +632,6 @@ impl Device for SeeedDevice {
                     }
                 }
 
-                debug_log(&format!(
-                    "read_msgs: returning {} msgs (timeout_ms={})", msgs.len(), timeout_ms
-                ));
                 Ok(msgs)
             }
         }
@@ -664,20 +647,21 @@ impl Device for SeeedDevice {
             return Err(DeviceError::InvalidChannelId);
         }
 
-        // Split borrow: transport and channel are separate fields of SeeedDevice.
         let fixed_frames = self.fixed_frames;
         let transport    = self.transport.as_mut().ok_or(DeviceError::NotConnected)?;
 
-        // Purge accumulated bus traffic so the subsequent read_msgs only sees
-        // frames that arrive after this request, not stale queue from other ECUs.
-        let _ = transport.clear_rx();
+        // Discard frames queued by the reader thread since the last exchange.
+        if let Some(rx) = &self.rx_chan { while rx.try_recv().is_ok() {} }
+        self.rx_buf.clear();
 
-        let ch           = self.channel.as_mut().unwrap();
+        let rx_buf  = &mut self.rx_buf;
+        let rx_chan  = self.rx_chan.as_ref().ok_or(DeviceError::NotConnected)?;
+        let ch      = self.channel.as_mut().unwrap();
 
         let mut sent = 0u32;
         match &mut ch.kind {
             ChannelKind::IsoTp(layer) => {
-                let mut raw = SeeedRawCan { transport, fixed_frames };
+                let mut raw = SeeedRawCan { transport, rx_buf, rx_chan, fixed_frames };
                 for msg in msgs {
                     layer.send_msg(msg, timeout_ms, &mut raw)?;
                     sent += 1;
@@ -736,10 +720,6 @@ impl Device for SeeedDevice {
                 let pattern   = can_id_from_filter_msg(&filter.pattern);
                 let fc_can_id = can_id_from_filter_msg(fc_msg);
                 let id        = layer.add_filter(mask, pattern, fc_can_id);
-                debug_log(&format!(
-                    "start_msg_filter: FLOW_CONTROL mask={:#010x} pattern={:#010x} fc_id={:#010x}",
-                    mask, pattern, fc_can_id
-                ));
                 Ok(id)
             }
         }

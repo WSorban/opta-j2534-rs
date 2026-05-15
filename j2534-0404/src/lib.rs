@@ -37,7 +37,7 @@ static LAST_ERROR: LazyLock<Mutex<String>> =
 #[allow(unreachable_code)]
 fn make_device() -> Box<dyn Device> {
     #[cfg(feature = "device-seeedstudio")]
-    { return Box::new(j2534_core::devices::seeedstudio::SeeedDevice::new()); }
+    { return Box::new(j2534_core::devices::seeedstudio::SeeedDevice::new().with_fixed_frames()); }
     #[cfg(feature = "device-opta")]
     { return Box::new(j2534_core::devices::opta::OptaDevice::new()); }
     #[cfg(feature = "device-loopback")]

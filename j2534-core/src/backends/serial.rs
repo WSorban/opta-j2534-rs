@@ -13,7 +13,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use serialport::{ClearBuffer, SerialPort};
+use serialport::SerialPort;
 
 use crate::error::TransportError;
 use crate::transport::Transport;
@@ -38,14 +38,39 @@ impl SerialTransport {
     /// Return the port name as reported by the underlying driver.
     pub fn name(&self) -> Option<String> { self.port.name() }
 
-    /// Discard all bytes waiting in the OS RX and TX buffers.
-    pub fn clear(&mut self) -> Result<(), TransportError> {
-        self.port.clear(ClearBuffer::All).map_err(|e| TransportError::Io(std::io::Error::other(e)))
-    }
-
-    /// Discard only the OS RX (receive) buffer.
-    pub fn clear_rx(&mut self) -> Result<(), TransportError> {
-        self.port.clear(ClearBuffer::Input).map_err(|e| TransportError::Io(std::io::Error::other(e)))
+    /// Clone the underlying port handle and spawn a reader thread that
+    /// continuously reads bytes and forwards them via the returned channel.
+    /// The thread exits when the [`Receiver`] end is dropped.
+    ///
+    /// [`Receiver`]: std::sync::mpsc::Receiver
+    pub fn spawn_reader(
+        &self,
+    ) -> Result<
+        (std::sync::mpsc::Receiver<Vec<u8>>, std::thread::JoinHandle<()>),
+        TransportError,
+    > {
+        let mut port = self.port
+            .try_clone()
+            .map_err(|e| TransportError::Io(std::io::Error::other(e)))?;
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let handle = std::thread::spawn(move || {
+            let mut tmp = [0u8; 256];
+            loop {
+                match port.read(&mut tmp) {
+                    Ok(n) if n > 0 => {
+                        if tx.send(tmp[..n].to_vec()).is_err() {
+                            break; // receiver dropped — main thread shutting down
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break, // device disconnected or fatal I/O error
+                }
+            }
+        });
+        Ok((rx, handle))
     }
 }
 
