@@ -402,6 +402,12 @@ fn device_meta(name: &str) -> Option<DeviceMeta> {
             key:       "J2534_Loopback",
             protocols: PROTO_ALL_0404,
         }),
+        "ftdi-kline" => Some(DeviceMeta {
+            vendor:    "FTDI",
+            name:      "K-Line Adapter",
+            key:       "FTDI_KLine_Adapter",
+            protocols: PROTO_ISO9141 | PROTO_ISO14230,
+        }),
         _ => None,
     }
 }
@@ -524,7 +530,7 @@ fn print_help() {
     println!("    help       Show this message");
     println!();
     println!("OPTIONS:");
-    println!("    --device <name>     Device to target (seeedstudio | opta | loopback)");
+    println!("    --device <name>     Device to target (seeedstudio | opta | loopback | ftdi-kline)");
     println!("    --api <ver>         J2534 API version: 0404 (default) or 0500");
     println!("    --release           Build/install in release mode");
     println!("    --target <triple>   Rust target triple (default: i686-pc-windows-msvc)");

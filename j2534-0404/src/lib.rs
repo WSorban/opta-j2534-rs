@@ -22,7 +22,18 @@ use types::*;
 
 use j2534_core::device::Device;
 use j2534_core::error::DeviceError;
-use j2534_core::types::{Filter, Msg, ProgrammingTarget};
+use j2534_core::types::{Filter, IoctlData, Msg, ProgrammingTarget};
+
+// ── Debug logging ─────────────────────────────────────────────────────────────
+
+fn dbg(msg: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(msg)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW(wide.as_ptr()); }
+}
 
 // ── Global device state ───────────────────────────────────────────────────────
 
@@ -42,6 +53,8 @@ fn make_device() -> Box<dyn Device> {
     { return Box::new(j2534_core::devices::opta::OptaDevice::new()); }
     #[cfg(feature = "device-loopback")]
     { return Box::new(j2534_core::devices::loopback::LoopbackDevice::new()); }
+    #[cfg(feature = "device-ftdi-kline")]
+    { return Box::new(j2534_core::devices::ftdikline::FtdiKlineDevice::new()); }
     panic!("no device feature enabled — build with --features device-<name>");
 }
 
@@ -123,8 +136,8 @@ pub extern "system" fn PassThruOpen(pName: *mut c_void, pDeviceID: *mut c_ulong)
         }
     };
     match result {
-        Ok(id) => { unsafe { *pDeviceID = id as c_ulong; } STATUS_NOERROR }
-        Err(e) => map_err(e),
+        Ok(id) => { dbg(&format!("[j2534] PassThruOpen OK id={id}")); unsafe { *pDeviceID = id as c_ulong; } STATUS_NOERROR }
+        Err(e) => { dbg(&format!("[j2534] PassThruOpen ERR {e}")); map_err(e) }
     }
 }
 
@@ -165,8 +178,8 @@ pub extern "system" fn PassThruConnect(
         }
     };
     match result {
-        Ok(id) => { unsafe { *pChannelID = id as c_ulong; } STATUS_NOERROR }
-        Err(e) => map_err(e),
+        Ok(id) => { dbg(&format!("[j2534] PassThruConnect OK proto={ProtocolID} baud={BaudRate} ch={id}")); unsafe { *pChannelID = id as c_ulong; } STATUS_NOERROR }
+        Err(e) => { dbg(&format!("[j2534] PassThruConnect ERR proto={ProtocolID} baud={BaudRate} {e}")); map_err(e) }
     }
 }
 
@@ -235,8 +248,8 @@ pub extern "system" fn PassThruWriteMsgs(
         }
     };
     match result {
-        Err(e) => map_err(e),
-        Ok(sent) => { unsafe { *pNumMsgs = sent as c_ulong; } STATUS_NOERROR }
+        Err(e) => { dbg(&format!("[j2534] PassThruWriteMsgs ERR ch={ChannelID} {e}")); map_err(e) }
+        Ok(sent) => { dbg(&format!("[j2534] PassThruWriteMsgs OK ch={ChannelID} sent={sent}")); unsafe { *pNumMsgs = sent as c_ulong; } STATUS_NOERROR }
     }
 }
 
@@ -397,7 +410,7 @@ pub extern "system" fn PassThruIoctl(
     pInput: *mut c_void,
     pOutput: *mut c_void,
 ) -> c_long {
-    let _ = (ChannelID, pInput, pOutput);
+    dbg(&format!("[j2534] PassThruIoctl ch={ChannelID} id=0x{IoctlID:02X}"));
     match IoctlID {
         // Buffer/filter clears — no persistent state to wipe at shim level.
         CLEAR_RX_BUFFER
@@ -405,6 +418,157 @@ pub extern "system" fn PassThruIoctl(
         | CLEAR_PERIODIC_MSGS
         | CLEAR_MSG_FILTERS
         | CLEAR_FUNCT_MSG_LOOKUP_TABLE => STATUS_NOERROR,
+
+        SET_CONFIG => {
+            if pInput.is_null() { return ERR_NULL_PARAMETER; }
+            let list = unsafe { &*(pInput as *const SCONFIG_LIST) };
+            let params: Vec<j2534_core::types::ConfigParam> =
+                if list.NumOfParams > 0 && !list.ConfigPtr.is_null() {
+                    unsafe {
+                        std::slice::from_raw_parts(list.ConfigPtr, list.NumOfParams as usize)
+                    }
+                    .iter()
+                    .map(|p| j2534_core::types::ConfigParam {
+                        parameter: p.Parameter as u32,
+                        value:     p.Value as u32,
+                    })
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+            let result = {
+                let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+                match guard.as_mut() {
+                    None => Err(DeviceError::NotConnected),
+                    Some(dev) => dev.ioctl(
+                        ChannelID as u32,
+                        SET_CONFIG as u32,
+                        Some(&IoctlData::Config(params)),
+                    ),
+                }
+            };
+            match result {
+                Ok(_)  => STATUS_NOERROR,
+                Err(e) => map_err(e),
+            }
+        }
+
+        // Return spec-defined defaults for any requested parameter.
+        GET_CONFIG => {
+            if pInput.is_null() { return ERR_NULL_PARAMETER; }
+            let list = unsafe { &*(pInput as *const SCONFIG_LIST) };
+            if list.NumOfParams > 0 && !list.ConfigPtr.is_null() {
+                let params = unsafe {
+                    std::slice::from_raw_parts_mut(list.ConfigPtr, list.NumOfParams as usize)
+                };
+                for p in params.iter_mut() {
+                    p.Value = default_config_value(p.Parameter);
+                }
+            }
+            STATUS_NOERROR
+        }
+
+        // ISO 9141 / ISO 14230 5-baud slow init.
+        FIVE_BAUD_INIT => {
+            if pInput.is_null() { return ERR_NULL_PARAMETER; }
+            let sba = unsafe { &*(pInput as *const SBYTE_ARRAY) };
+            if sba.NumOfBytes == 0 || sba.BytePtr.is_null() { return ERR_NULL_PARAMETER; }
+            let addr_bytes = unsafe {
+                std::slice::from_raw_parts(sba.BytePtr, sba.NumOfBytes as usize)
+            };
+            let result = {
+                let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+                match guard.as_mut() {
+                    None => Err(DeviceError::NotConnected),
+                    Some(dev) => dev.ioctl(
+                        ChannelID as u32,
+                        FIVE_BAUD_INIT as u32,
+                        Some(&IoctlData::Bytes(addr_bytes.to_vec())),
+                    ),
+                }
+            };
+            match result {
+                Err(e) => map_err(e),
+                Ok(output) => {
+                    if !pOutput.is_null() {
+                        if let Some(IoctlData::Bytes(kw)) = output {
+                            let sba_out = unsafe { &mut *(pOutput as *mut SBYTE_ARRAY) };
+                            let n = kw.len().min(sba_out.NumOfBytes as usize);
+                            if n > 0 && !sba_out.BytePtr.is_null() {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(kw.as_ptr(), sba_out.BytePtr, n);
+                                }
+                                sba_out.NumOfBytes = n as c_ulong;
+                            }
+                        }
+                    }
+                    STATUS_NOERROR
+                }
+            }
+        }
+
+        // ISO 14230 fast init.
+        FAST_INIT => {
+            let input_data = if pInput.is_null() {
+                None
+            } else {
+                let msg = unsafe { msg_from_c(pInput as *const PASSTHRU_MSG) };
+                Some(IoctlData::Bytes(msg.data))
+            };
+            let result = {
+                let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+                match guard.as_mut() {
+                    None => Err(DeviceError::NotConnected),
+                    Some(dev) => dev.ioctl(
+                        ChannelID as u32,
+                        FAST_INIT as u32,
+                        input_data.as_ref(),
+                    ),
+                }
+            };
+            match result {
+                Err(e) => map_err(e),
+                Ok(output) => {
+                    if !pOutput.is_null() {
+                        if let Some(IoctlData::Bytes(data)) = output {
+                            let out = unsafe { &mut *(pOutput as *mut PASSTHRU_MSG) };
+                            let n = data.len().min(4128);
+                            out.ProtocolID     = ISO14230;
+                            out.RxStatus       = 0;
+                            out.TxFlags        = 0;
+                            out.Timestamp      = 0;
+                            out.DataSize       = n as c_ulong;
+                            out.ExtraDataIndex = n as c_ulong;
+                            out.Data[..n].copy_from_slice(&data[..n]);
+                        }
+                    }
+                    STATUS_NOERROR
+                }
+            }
+        }
+
         _ => ERR_INVALID_IOCTL_ID,
+    }
+}
+
+fn default_config_value(parameter: c_ulong) -> c_ulong {
+    match parameter {
+        DATA_RATE     => 10_400,
+        LOOPBACK      => 0,
+        P1_MAX        => 40,
+        P3_MIN        => 110,
+        P4_MIN        => 10,
+        W1            => 300,
+        W2            => 20,
+        W3            => 20,
+        W4            => 50,
+        W5            => 300,
+        TIDLE         => 300,
+        TINIL         => 25,
+        TWUP          => 50,
+        PARITY        => 0,
+        DATA_BITS     => 0,
+        FIVE_BAUD_MOD => 0,
+        _             => 0,
     }
 }

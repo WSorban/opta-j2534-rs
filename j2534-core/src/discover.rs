@@ -29,6 +29,24 @@ pub fn find_serial_ports(vid: Option<u16>) -> Vec<String> {
         .collect()
 }
 
+/// Return the FTDI USB serial number for a COM port, if the port is a USB
+/// serial device and the OS reported its serial number.
+///
+/// The returned string is passed directly to `libftd2xx::Ftdi::with_serial_number`
+/// so the D2XX library can open the exact device without ambiguity.
+#[cfg(feature = "_transport-serial")]
+pub fn port_to_ftdi_serial(port_name: &str) -> Option<String> {
+    use serialport::SerialPortType;
+    serialport::available_ports()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.port_name == port_name)
+        .and_then(|p| match p.port_type {
+            SerialPortType::UsbPort(info) => info.serial_number,
+            _ => None,
+        })
+}
+
 /// Choose one port from a list of candidates.
 ///
 /// | Candidate count | Behaviour |

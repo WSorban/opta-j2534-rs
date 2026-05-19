@@ -436,6 +436,7 @@ pub struct SeeedDevice {
     rx_buf:       RxBuf,
     rx_chan:       Option<mpsc::Receiver<Vec<u8>>>,
     rx_thread:     Option<std::thread::JoinHandle<()>>,
+    rx_stop:       Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl SeeedDevice {
@@ -449,6 +450,7 @@ impl SeeedDevice {
             rx_buf:       RxBuf::new(),
             rx_chan:       None,
             rx_thread:     None,
+            rx_stop:       None,
         }
     }
 
@@ -462,6 +464,7 @@ impl SeeedDevice {
             rx_buf:       RxBuf::new(),
             rx_chan:       None,
             rx_thread:     None,
+            rx_stop:       None,
         }
     }
 
@@ -522,17 +525,20 @@ impl Device for SeeedDevice {
         };
         self.port_name = port.clone();
         let t = SerialTransport::open(&port, SERIAL_BAUD, SERIAL_TIMEOUT)?;
-        let (rx, handle) = t.spawn_reader().map_err(DeviceError::Transport)?;
+        let (rx, handle, stop) = t.spawn_reader().map_err(DeviceError::Transport)?;
         self.transport = Some(t);
         self.rx_chan    = Some(rx);
         self.rx_thread  = Some(handle);
+        self.rx_stop    = Some(stop);
         Ok(DEVICE_ID)
     }
 
     fn close(&mut self, device_id: u32) -> Result<(), DeviceError> {
         if device_id != DEVICE_ID { return Err(DeviceError::InvalidDeviceId); }
         self.channel = None;
-        // Drop the receiver to signal the reader thread to exit, then join it.
+        if let Some(flag) = self.rx_stop.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         drop(self.rx_chan.take());
         if let Some(h) = self.rx_thread.take() { let _ = h.join(); }
         self.transport = None;

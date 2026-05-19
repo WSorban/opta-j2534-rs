@@ -9,6 +9,7 @@ edition = "2024"
 device-loopback    = []
 device-opta        = ["dep:rusb", "_transport-usb"]
 device-seeedstudio = ["_transport-serial"]
+device-ftdi-kline  = ["_transport-serial", "dep:libftd2xx"]
 
 # Internal transport markers — not intended to be set directly by users.
 # Add a new device feature that sets one of these when it needs that transport.
@@ -19,6 +20,7 @@ _transport-tcp    = []
 [dependencies]
 rusb       = { version = "0.9", optional = true }
 serialport = { version = "4",   optional = true }
+libftd2xx  = { version = "0.33", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }

@@ -11,6 +11,7 @@
 //! underlying byte channel differs.
 
 use std::io::{Read, Write};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use serialport::SerialPort;
@@ -38,17 +39,37 @@ impl SerialTransport {
     /// Return the port name as reported by the underlying driver.
     pub fn name(&self) -> Option<String> { self.port.name() }
 
+    pub fn set_break(&mut self) -> Result<(), TransportError> {
+        self.port.set_break().map_err(|e| TransportError::Io(std::io::Error::other(e)))
+    }
+
+    pub fn clear_break(&mut self) -> Result<(), TransportError> {
+        self.port.clear_break().map_err(|e| TransportError::Io(std::io::Error::other(e)))
+    }
+
+    pub fn set_timeout(&mut self, timeout: Duration) -> Result<(), TransportError> {
+        self.port.set_timeout(timeout).map_err(|e| TransportError::Io(std::io::Error::other(e)))
+    }
+
+    pub fn clear_input_buffer(&mut self) -> Result<(), TransportError> {
+        self.port
+            .clear(serialport::ClearBuffer::Input)
+            .map_err(|e| TransportError::Io(std::io::Error::other(e)))
+    }
+
     /// Clone the underlying port handle and spawn a reader thread that
     /// continuously reads bytes and forwards them via the returned channel.
-    /// The thread exits when the [`Receiver`] end is dropped.
     ///
-    /// [`Receiver`]: std::sync::mpsc::Receiver
+    /// Returns `(receiver, join_handle, stop_flag)`.  Set `stop_flag` to `true`
+    /// and drop the receiver to unblock the thread within one read-timeout cycle.
     pub fn spawn_reader(
         &self,
     ) -> Result<
-        (std::sync::mpsc::Receiver<Vec<u8>>, std::thread::JoinHandle<()>),
+        (std::sync::mpsc::Receiver<Vec<u8>>, std::thread::JoinHandle<()>, Arc<AtomicBool>),
         TransportError,
     > {
+        let stop       = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
         let mut port = self.port
             .try_clone()
             .map_err(|e| TransportError::Io(std::io::Error::other(e)))?;
@@ -65,12 +86,15 @@ impl SerialTransport {
                     Ok(_) => {}
                     Err(ref e)
                         if e.kind() == std::io::ErrorKind::TimedOut
-                            || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            || e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        if stop_clone.load(Ordering::Relaxed) { break; }
+                    }
                     Err(_) => break, // device disconnected or fatal I/O error
                 }
             }
         });
-        Ok((rx, handle))
+        Ok((rx, handle, stop))
     }
 }
 

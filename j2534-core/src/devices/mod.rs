@@ -4,10 +4,12 @@
 //! crate (e.g. `--features device-opta`).  The device implementation
 //! internally selects and configures the appropriate transport.
 //!
-//! | Module    | Feature           | Transport  |
-//! |-----------|-------------------|------------|
-//! | loopback  | `device-loopback` | none       |
-//! | opta      | `device-opta`     | USB bulk   |
+//! | Module     | Feature              | Transport  |
+//! |------------|----------------------|------------|
+//! | loopback   | `device-loopback`    | none       |
+//! | opta       | `device-opta`        | USB bulk   |
+//! | seeedstudio| `device-seeedstudio` | serial     |
+//! | ftdikline  | `device-ftdi-kline`  | serial     |
 
 #[cfg(feature = "device-loopback")]
 pub mod loopback;
@@ -17,3 +19,6 @@ pub mod opta;
 
 #[cfg(feature = "device-seeedstudio")]
 pub mod seeedstudio;
+
+#[cfg(feature = "device-ftdi-kline")]
+pub mod ftdikline;

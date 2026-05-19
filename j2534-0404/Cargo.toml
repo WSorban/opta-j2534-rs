@@ -10,6 +10,10 @@ crate-type = ["cdylib"]
 device-loopback    = ["j2534-core/device-loopback"]
 device-opta        = ["j2534-core/device-opta"]
 device-seeedstudio = ["j2534-core/device-seeedstudio"]
+device-ftdi-kline  = ["j2534-core/device-ftdi-kline"]
 
 [dependencies]
 j2534-core = { path = "../j2534-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_System_Diagnostics_Debug"] }
