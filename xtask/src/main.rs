@@ -712,7 +712,6 @@ fn next(args: &[String], i: usize, flag: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-
 fn cargo() -> Command {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(cargo);
