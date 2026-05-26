@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+# Read-only consumer of device metadata. No device features enabled — xtask
+# only needs the META constants, not the runtime impl.
+j2534-core = { path = "../j2534-core" }
 
 [target.'cfg(windows)'.dependencies]
 winreg      = "0.52"

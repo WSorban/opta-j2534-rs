@@ -36,8 +36,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$regFileName = "j2534_${Api}_${Device}.reg"
-$dllFileName = "j2534_${Api}_${Device}.dll"
+$regFileName = "opta_j2534_${Api}_${Device}.reg"
+$dllFileName = "opta_j2534_${Api}_${Device}.dll"
 
 # Single-quoted here-string: NO interpolation happens here, so $vars stay literal
 # in the emitted installer. Placeholders __REGFILE__ / __DLLFILE__ are

@@ -21,6 +21,20 @@
 //! `echo_pending`.  The next `read_msgs` call discards exactly that many bytes
 //! from the head of the receive stream before delivering data to the application.
 
+pub const META: super::DeviceMeta = super::DeviceMeta {
+    slug: "ftdi-kline",
+    vendor: "FTDI",
+    name: "OPTA: FTDI K-Line Adapter",
+    key: "OPTA_FTDI_KLine_Adapter",
+    protocols: super::PROTO_ISO9141 | super::PROTO_ISO14230,
+};
+
+#[cfg(feature = "device-ftdi-kline")]
+pub use self::imp::*;
+
+#[cfg(feature = "device-ftdi-kline")]
+mod imp {
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -790,3 +804,5 @@ impl Device for FtdiKlineDevice {
         }
     }
 }
+
+}  // mod imp

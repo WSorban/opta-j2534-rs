@@ -83,7 +83,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: build-${{ matrix.target }}
-      - name: build j2534_0404_tactrix.dll
+      - name: build opta_j2534_0404_tactrix.dll
         run: >
           cargo build
           -p j2534-0404
@@ -93,8 +93,8 @@ jobs:
       - name: rename to device-named output
         shell: pwsh
         run: |
-          $src = "target\${{ matrix.target }}\release\j2534_0404.dll"
-          $dst = "target\${{ matrix.target }}\release\j2534_0404_tactrix.dll"
+          $src = "target\${{ matrix.target }}\release\opta_j2534_0404.dll"
+          $dst = "target\${{ matrix.target }}\release\opta_j2534_0404_tactrix.dll"
           Copy-Item $src $dst -Force
           Get-Item $dst | Format-List Name, Length, FullName
       - name: generate registry file
@@ -105,14 +105,14 @@ jobs:
           $artifactDir = "target\${{ matrix.target }}\release\artifact"
           Remove-Item -Recurse -Force $artifactDir -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $artifactDir | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\j2534_0404_tactrix.dll" $artifactDir -Force
-          Copy-Item "target\${{ matrix.target }}\release\j2534_0404_tactrix.reg" $artifactDir -Force
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\generate-install-helper.ps1 -Device tactrix -Api 0404 -OutputPath "$artifactDir\install-j2534-0404-tactrix.ps1"
+          Copy-Item "target\${{ matrix.target }}\release\opta_j2534_0404_tactrix.dll" $artifactDir -Force
+          Copy-Item "target\${{ matrix.target }}\release\opta_j2534_0404_tactrix.reg" $artifactDir -Force
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\generate-install-helper.ps1 -Device tactrix -Api 0404 -OutputPath "$artifactDir\install-opta-j2534-0404-tactrix.ps1"
 
       - name: upload DLL + registry artifact
         uses: actions/upload-artifact@v4
         with:
-          name: j2534_0404_tactrix-${{ matrix.target }}
+          name: opta-j2534-0404-tactrix-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/artifact
           if-no-files-found: error
 
@@ -186,10 +186,10 @@ jobs:
       - name: stage DLLs with target suffix in filename
         run: |
           mkdir -p release
-          for dir in artifacts/j2534_0404_tactrix-*/; do
-            target="${dir#artifacts/j2534_0404_tactrix-}"
+          for dir in artifacts/opta-j2534-0404-tactrix-*/; do
+            target="${dir#artifacts/opta-j2534-0404-tactrix-}"
             target="${target%/}"
-            cp "${dir}j2534_0404_tactrix.dll" "release/j2534_0404_tactrix-${target}.dll"
+            cp "${dir}opta_j2534_0404_tactrix.dll" "release/opta_j2534_0404_tactrix-${target}.dll"
           done
           ls -la release/
       - name: create GitHub Release

@@ -42,7 +42,7 @@ opta-j2534-rs/
 │   Device implementations             │  one per target device
 │   devices/seeedstudio.rs             │  → serial transport (USB virtual COM)
 │   devices/ftdikline.rs               │  → serial transport (FTDI USB-UART)
-│   devices/opta.rs                    │  → USB bulk transport
+│   devices/nucleo_f446re.rs          │  → USB bulk transport
 │   devices/tactrix/                   │  → USB bulk (libusb-1.0)
 │   devices/loopback.rs                │  → in-process echo (no hardware)
 └──────────────┬───────────────────────┘
@@ -59,7 +59,7 @@ opta-j2534-rs/
 
 **Feature flags select the target device, not the transport.**  The transport is an implementation detail chosen by the device driver.
 
-For example, `--features device-seeedstudio` compiles in the Seeed Studio CAN analyzer driver, which internally uses a serial transport.  `--features device-opta` compiles in the OPTA board driver, which internally uses USB bulk.  Callers never choose the transport directly.
+For example, `--features device-seeedstudio` compiles in the Seeed Studio CAN analyzer driver, which internally uses a serial transport.  `--features device-nucleo-f446re` compiles in the ST Nucleo-F446RE board driver, which internally uses USB bulk.  Callers never choose the transport directly.
 
 This makes it straightforward to add support for new hardware: create a file under `devices/`, implement the `Device` trait, wire up whichever transport(s) the hardware uses, and add a feature flag.  The optional dependencies (`rusb`, `serialport`) are pulled in automatically by the device that needs them via internal transport markers in `j2534-core/Cargo.toml`.
 
@@ -80,7 +80,7 @@ Both shims are kept intentionally thin.  All protocol logic lives in `j2534-core
 | `device-tactrix` | Tactrix Openport 2.0 | USB bulk (libusb-1.0, cross-platform) | ISO9141, ISO14230, CAN, ISO15765 | Working — Honda K-line + CAN UDS flash verified end-to-end ([details](j2534-core/src/devices/tactrix/README.md)) |
 | `device-seeedstudio` | Seeed Studio USB-CAN Analyzer (and clones) | Serial / USB CDC | CAN (raw) | Working |
 | `device-ftdi-kline` | Generic FTDI USB-UART → K-line | Serial via `libftd2xx` | ISO9141, ISO14230 | Stub — opens the FTDI device, no protocol logic yet |
-| `device-opta` | Custom OPTA board (STM32G474) | USB bulk (rusb) | CAN (planned) | `open()` only |
+| `device-nucleo-f446re` | ST Nucleo-F446RE dev board (STM32F446RE) | USB bulk (rusb) | CAN (planned) | `open()` only |
 | `device-loopback` | In-process loopback | None | All (echo) | Working |
 
 ### Tactrix Openport 2.0
@@ -135,7 +135,7 @@ Message filtering is implemented in software — up to 8 simultaneous PASS or BL
 
 - Rust toolchain via [rustup](https://rustup.rs)
 - 32-bit MSVC target (required, see below): `rustup target add i686-pc-windows-msvc`
-- For `device-opta` and `device-tactrix`: a working libusb installation, or let `rusb` build its bundled vendored copy
+- For `device-nucleo-f446re` and `device-tactrix`: a working libusb installation, or let `rusb` build its bundled vendored copy
 - For `device-tactrix` on Windows: the device must be bound to `WinUSB.sys` / `libusbK` / `libusb-win32` (see the Tactrix section above)
 - For `device-ftdi-kline`: FTDI's D2XX driver (`libftd2xx`); on Windows that's the standard FTDI VCP/D2XX install
 
@@ -217,7 +217,7 @@ You can still use `cargo build` directly; the output will have the generic name 
 
 ```powershell
 cargo build -p j2534-0404 --features device-seeedstudio
-cargo build -p j2534-0404 --features device-opta --release
+cargo build -p j2534-0404 --features device-nucleo-f446re --release
 cargo build -p j2534-0404 --features device-loopback
 ```
 

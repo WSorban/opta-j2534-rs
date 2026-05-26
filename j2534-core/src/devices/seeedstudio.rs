@@ -57,6 +57,20 @@
 //! For ISO 15765 the payload is the fully-reassembled UDS body; the ISO-TP
 //! framing (PCI bytes, FC frames) is handled transparently by this driver.
 
+pub const META: super::DeviceMeta = super::DeviceMeta {
+    slug: "seeedstudio",
+    vendor: "Seeed Studio",
+    name: "OPTA: Seeed USB-CAN Analyzer",
+    key: "OPTA_Seeed_USB-CAN_Analyzer",
+    protocols: super::PROTO_CAN | super::PROTO_ISO15765,
+};
+
+#[cfg(feature = "device-seeedstudio")]
+pub use self::imp::*;
+
+#[cfg(feature = "device-seeedstudio")]
+mod imp {
+
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -902,3 +916,5 @@ impl Device for SeeedDevice {
         Err(DeviceError::NotSupported)
     }
 }
+
+}  // mod imp

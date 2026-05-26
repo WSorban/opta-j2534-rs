@@ -464,6 +464,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "j2534-core",
  "windows-sys 0.52.0",
  "winreg",
 ]

@@ -6,6 +6,20 @@
 //!
 //! Enable with `--features device-loopback`.
 
+pub const META: super::DeviceMeta = super::DeviceMeta {
+    slug: "loopback",
+    vendor: "OPTA",
+    name: "OPTA: Loopback",
+    key: "OPTA_Loopback",
+    protocols: super::PROTO_ALL_0404,
+};
+
+#[cfg(feature = "device-loopback")]
+pub use self::imp::*;
+
+#[cfg(feature = "device-loopback")]
+mod imp {
+
 use std::collections::VecDeque;
 
 use crate::device::Device;
@@ -191,3 +205,5 @@ impl Device for LoopbackDevice {
         Ok(None)
     }
 }
+
+}  // mod imp

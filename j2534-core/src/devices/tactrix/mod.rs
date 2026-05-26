@@ -29,12 +29,37 @@
 //! `libusb0.sys`, or UsbDk — e.g. via Zadig / libwdi).  On Linux/macOS no
 //! rebinding is required.
 
-mod protocol;
+pub const META: crate::devices::DeviceMeta = crate::devices::DeviceMeta {
+    slug: "tactrix",
+    vendor: "Tactrix",
+    name: "OPTA: Tactrix OpenPort 2.0",
+    key: "OPTA_Tactrix_Openport_2_0",
+    protocols: crate::devices::PROTO_ISO9141
+        | crate::devices::PROTO_ISO14230
+        | crate::devices::PROTO_CAN
+        | crate::devices::PROTO_ISO15765,
+};
+
+// Parser is feature-independent (pure data); kept at the original module path
+// so the `--lib devices::tactrix::protocol` test target still resolves.
+pub mod protocol;
 
 pub use protocol::{
     PROTO_CAN, PROTO_ISO9141, PROTO_ISO14230, PROTO_ISO15765, PacketKind, ParseError, TactrixFrame,
     parse_frame,
 };
+
+#[cfg(feature = "device-tactrix")]
+mod io;
+
+#[cfg(feature = "device-tactrix")]
+pub use self::imp::*;
+
+#[cfg(feature = "device-tactrix")]
+mod imp {
+
+use super::io;
+use super::protocol::{PacketKind, ParseError, TactrixFrame, parse_frame};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -85,7 +110,6 @@ const TX_FLAG_ISO15765_FRAME_PAD: u32 = 0x40;
 
 // ── Backend handle ──────────────────────────────────────────────────────────
 
-mod io;
 use io::BulkIo;
 
 /// J2534 device handle for a Tactrix Openport 2.0.
@@ -1027,3 +1051,5 @@ fn trace(msg: &str) {
 
 #[cfg(not(windows))]
 fn trace(_msg: &str) {}
+
+}  // mod imp

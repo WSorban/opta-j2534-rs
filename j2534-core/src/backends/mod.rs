@@ -1,7 +1,7 @@
 //! Raw transport implementations.
 //!
 //! These are internal to `j2534-core`.  Select a device via its feature flag
-//! (e.g. `device-opta`) — the device pulls in whichever transport it needs.
+//! (e.g. `device-tactrix`) — the device pulls in whichever transport it needs.
 //!
 //! | Module     | Internal gate       | Dep              |
 //! |------------|---------------------|------------------|

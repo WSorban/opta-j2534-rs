@@ -1,6 +1,6 @@
-//! OPTA pass-thru device — STM32G474 USB FS via bulk transfer.
+//! ST Nucleo-F446RE pass-thru device — STM32F446RE USB FS via bulk transfer.
 //!
-//! Enable with `--features device-opta`.
+//! Enable with `--features device-nucleo-f446re`.
 //!
 //! # Status
 //! Skeleton only.  `open` establishes the USB connection; all channel and
@@ -8,8 +8,22 @@
 //! framing protocol is implemented.
 //!
 //! # USB identifiers
-//! `OPTA_VID` and `OPTA_PID` are placeholders; fill them in once the
+//! `NUCLEO_VID` and `NUCLEO_PID` are placeholders; fill them in once the
 //! firmware assigns permanent identifiers.
+
+pub const META: super::DeviceMeta = super::DeviceMeta {
+    slug: "nucleo-f446re",
+    vendor: "ST",
+    name: "OPTA: ST Nucleo-F446RE",
+    key: "OPTA_ST_Nucleo_F446RE",
+    protocols: super::PROTO_CAN,
+};
+
+#[cfg(feature = "device-nucleo-f446re")]
+pub use self::imp::*;
+
+#[cfg(feature = "device-nucleo-f446re")]
+mod imp {
 
 use std::time::Duration;
 
@@ -18,23 +32,23 @@ use crate::device::Device;
 use crate::error::DeviceError;
 use crate::types::{Filter, IoctlData, Msg, ProgrammingTarget, VersionInfo};
 
-const OPTA_VID: u16 = 0x0000; // TODO: assign firmware VID
-const OPTA_PID: u16 = 0x0000; // TODO: assign firmware PID
-const OPTA_INTERFACE: u8 = 0;
-const OPTA_EP_OUT: u8 = 0x01;
-const OPTA_EP_IN: u8 = 0x81;
+const NUCLEO_VID: u16 = 0x0000; // TODO: assign firmware VID
+const NUCLEO_PID: u16 = 0x0000; // TODO: assign firmware PID
+const NUCLEO_INTERFACE: u8 = 0;
+const NUCLEO_EP_OUT: u8 = 0x01;
+const NUCLEO_EP_IN: u8 = 0x81;
 const USB_TIMEOUT: Duration = Duration::from_millis(1000);
 
 const DEVICE_ID: u32 = 1;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// OPTA pass-thru [`Device`] backed by USB bulk transfer.
-pub struct OptaDevice {
+/// ST Nucleo-F446RE pass-thru [`Device`] backed by USB bulk transfer.
+pub struct NucleoF446reDevice {
     transport: Option<UsbBulkTransport>,
     last_error: String,
 }
 
-impl OptaDevice {
+impl NucleoF446reDevice {
     pub fn new() -> Self {
         Self {
             transport: None,
@@ -43,20 +57,20 @@ impl OptaDevice {
     }
 }
 
-impl Default for OptaDevice {
+impl Default for NucleoF446reDevice {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Device for OptaDevice {
+impl Device for NucleoF446reDevice {
     fn open(&mut self, _name: Option<&str>) -> Result<u32, DeviceError> {
         let t = UsbBulkTransport::open(
-            OPTA_VID,
-            OPTA_PID,
-            OPTA_INTERFACE,
-            OPTA_EP_OUT,
-            OPTA_EP_IN,
+            NUCLEO_VID,
+            NUCLEO_PID,
+            NUCLEO_INTERFACE,
+            NUCLEO_EP_OUT,
+            NUCLEO_EP_IN,
             USB_TIMEOUT,
         )?;
         self.transport = Some(t);
@@ -163,3 +177,5 @@ impl Device for OptaDevice {
         Err(DeviceError::NotConnected)
     }
 }
+
+}  // mod imp

@@ -4,15 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [lib]
+name = "opta_j2534_0500"
 crate-type = ["cdylib"]
 
 [features]
-device-loopback    = ["j2534-core/device-loopback"]
-device-opta        = ["j2534-core/device-opta"]
-device-seeedstudio = ["j2534-core/device-seeedstudio"]
-device-ftdi-kline  = ["j2534-core/device-ftdi-kline"]
-device-tactrix     = ["j2534-core/device-tactrix"]
-rusb-vendored      = ["j2534-core/rusb-vendored"]
+device-loopback       = ["j2534-core/device-loopback"]
+device-nucleo-f446re  = ["j2534-core/device-nucleo-f446re"]
+device-seeedstudio    = ["j2534-core/device-seeedstudio"]
+device-ftdi-kline     = ["j2534-core/device-ftdi-kline"]
+device-tactrix        = ["j2534-core/device-tactrix"]
+rusb-vendored         = ["j2534-core/rusb-vendored"]
 
 [dependencies]
 j2534-core = { path = "../j2534-core" }

@@ -43,7 +43,7 @@
 //!
 //! # Options
 //!
-//!   --device   Device feature name (required). E.g. `seeedstudio`, `opta`, `loopback`.
+//!   --device   Device feature name (required). E.g. `seeedstudio`, `nucleo-f446re`, `loopback`.
 //!   --api      J2534 API version. `0404` (default) or `0500`.
 //!   --release  Build in release mode (default: debug).
 //!   --target   Rust target triple (default: i686-pc-windows-msvc).
@@ -52,7 +52,7 @@
 //!
 //! ```text
 //! cargo xtask build     --device seeedstudio
-//! cargo xtask build     --device opta --release
+//! cargo xtask build     --device nucleo-f446re --release
 //! cargo xtask install   --device seeedstudio
 //! cargo xtask install   --device seeedstudio --release
 //! cargo xtask uninstall --device seeedstudio
@@ -61,6 +61,8 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+use j2534_core::devices::{PROTOCOL_FLAGS, by_slug as device_meta};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -122,7 +124,7 @@ fn build(args: &[String]) -> ExitCode {
     std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy failed: {e}"));
     eprintln!("output: {}", dst.display());
 
-    let src_stem = format!("j2534_{}", opts.api.replace('-', "_"));
+    let src_stem = format!("opta_j2534_{}", opts.api.replace('-', "_"));
     let dst_stem = format!("{src_stem}_{}", opts.device);
     let profile_dir = dst.parent().unwrap();
     let src_pdb = profile_dir.join(format!("{src_stem}.pdb"));
@@ -135,7 +137,7 @@ fn build(args: &[String]) -> ExitCode {
 }
 
 fn default_install_dir(target: &Option<String>) -> PathBuf {
-    const INSTALL_ROOT: &str = "opta-j2534-rs";
+    const INSTALL_ROOT: &str = "OPTA";
 
     let root = if let Some(t) = target {
         if t.contains("i686") {
@@ -172,7 +174,7 @@ fn default_install_dir(target: &Option<String>) -> PathBuf {
 }
 
 fn installed_dll_path(api: &str, device: &str, target: &Option<String>) -> PathBuf {
-    let stem = format!("j2534_{}_{}", api.replace('-', "_"), device);
+    let stem = format!("opta_j2534_{}_{}", api.replace('-', "_"), device);
     default_install_dir(target).join(format!("{stem}.dll"))
 }
 
@@ -459,7 +461,7 @@ fn regfile(args: &[String]) -> ExitCode {
     let install_str = install_path.to_str().unwrap();
     let install_str = install_str.strip_prefix(r"\\?\").unwrap_or(install_str);
 
-    let dst_stem = format!("j2534_{}_{}", opts.api.replace('-', "_"), opts.device);
+    let dst_stem = format!("opta_j2534_{}_{}", opts.api.replace('-', "_"), opts.device);
     let reg_path = dll
         .parent()
         .expect("DLL parent directory must exist")
@@ -564,86 +566,6 @@ fn uninstall_platform(_api: &str, _key: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-// ── device metadata ───────────────────────────────────────────────────────────
-
-/// Static per-device metadata used for registry install.
-struct DeviceMeta {
-    /// Company / manufacturer name  → written as `"Vendor"` registry value.
-    vendor: &'static str,
-    /// Product name (no vendor prefix) → written as `"Name"` registry value.
-    name: &'static str,
-    /// Windows registry subkey — machine-friendly slug, no spaces.
-    key: &'static str,
-    /// `ProtocolsSupported` bitmask (SAE J2534-1:2004 §3.5).
-    protocols: u32,
-}
-
-/// J2534 v04.04 `ProtocolsSupported` bitmask (SAE J2534-1:2004 §3.5, bit N-1 = protocol N).
-const PROTO_J1850VPW: u32 = 1 << 0;
-const PROTO_J1850PWM: u32 = 1 << 1;
-const PROTO_ISO9141: u32 = 1 << 2;
-const PROTO_ISO14230: u32 = 1 << 3;
-const PROTO_CAN: u32 = 1 << 4;
-const PROTO_ISO15765: u32 = 1 << 5; // unused until SW ISO-TP layer lands
-const PROTO_SCI_A_ENGINE: u32 = 1 << 6;
-const PROTO_SCI_A_TRANS: u32 = 1 << 7;
-const PROTO_SCI_B_ENGINE: u32 = 1 << 8;
-const PROTO_SCI_B_TRANS: u32 = 1 << 9;
-const PROTO_ALL_0404: u32 = 0x03FF;
-
-/// Registry value name → bitmask bit, written as individual DWORD flags.
-const PROTOCOL_FLAGS: &[(&str, u32)] = &[
-    ("J1850VPW", PROTO_J1850VPW),
-    ("J1850PWM", PROTO_J1850PWM),
-    ("ISO9141", PROTO_ISO9141),
-    ("ISO14230", PROTO_ISO14230),
-    ("CAN", PROTO_CAN),
-    ("ISO15765", PROTO_ISO15765),
-    ("SCI_A_ENGINE", PROTO_SCI_A_ENGINE),
-    ("SCI_A_TRANS", PROTO_SCI_A_TRANS),
-    ("SCI_B_ENGINE", PROTO_SCI_B_ENGINE),
-    ("SCI_B_TRANS", PROTO_SCI_B_TRANS),
-];
-
-/// Return static metadata for a known device, or `None` for an unrecognised name.
-///
-/// **Add a new entry here when adding a new device.**
-fn device_meta(name: &str) -> Option<DeviceMeta> {
-    match name {
-        "seeedstudio" => Some(DeviceMeta {
-            vendor: "Seeed Studio",
-            name: "USB-CAN Analyzer",
-            key: "Seeed_USB-CAN_Analyzer",
-            protocols: PROTO_CAN | PROTO_ISO15765,
-        }),
-        "opta" => Some(DeviceMeta {
-            vendor: "Arduino",
-            name: "OPTA J2534",
-            key: "Arduino_OPTA_J2534",
-            protocols: PROTO_CAN,
-        }),
-        "loopback" => Some(DeviceMeta {
-            vendor: "opta-j2534-rs",
-            name: "Loopback",
-            key: "J2534_Loopback",
-            protocols: PROTO_ALL_0404,
-        }),
-        "ftdi-kline" => Some(DeviceMeta {
-            vendor: "FTDI",
-            name: "K-Line Adapter",
-            key: "FTDI_KLine_Adapter",
-            protocols: PROTO_ISO9141 | PROTO_ISO14230,
-        }),
-        "tactrix" => Some(DeviceMeta {
-            vendor: "Tactrix",
-            name: "Openport 2.0",
-            key: "Tactrix_Openport_2_0",
-            protocols: PROTO_ISO9141 | PROTO_ISO14230 | PROTO_CAN | PROTO_ISO15765,
-        }),
-        _ => None,
-    }
-}
-
 /// Return (generic_dll_path, device_named_dll_path) for the given build config.
 fn dll_paths(
     api: &str,
@@ -656,7 +578,7 @@ fn dll_paths(
         Some(t) => target_dir.join(t).join(profile),
         None => target_dir.join(profile),
     };
-    let pkg_stem = format!("j2534_{}", api.replace('-', "_"));
+    let pkg_stem = format!("opta_j2534_{}", api.replace('-', "_"));
     let src = dll_path(&profile_dir, &pkg_stem);
     let dst = dll_path(&profile_dir, &format!("{pkg_stem}_{device}"));
     (src, dst)
@@ -795,18 +717,18 @@ fn print_help() {
     println!();
     println!("OPTIONS:");
     println!(
-        "    --device <name>     Device to target (seeedstudio | opta | loopback | ftdi-kline)"
+        "    --device <name>     Device to target (seeedstudio | nucleo-f446re | loopback | ftdi-kline | tactrix)"
     );
     println!("    --api <ver>         J2534 API version: 0404 (default) or 0500");
     println!("    --release           Build/install in release mode");
     println!("    --target <triple>   Rust target triple (default: i686-pc-windows-msvc)");
     println!();
-    println!("    Display name and registry key are defined per-device in device_meta().");
+    println!("    Display name and registry key are defined per-device in each device's META.");
     println!("    No extra flags are needed for install/uninstall.");
     println!();
     println!("EXAMPLES:");
     println!("    cargo xtask build     --device seeedstudio");
-    println!("    cargo xtask build     --device opta --release");
+    println!("    cargo xtask build     --device nucleo-f446re --release");
     println!("    cargo xtask install   --device seeedstudio");
     println!("    cargo xtask install   --device seeedstudio --release");
     println!("    cargo xtask uninstall --device seeedstudio");

@@ -70,9 +70,9 @@ fn make_device() -> Box<dyn Device> {
     {
         return Box::new(j2534_core::devices::seeedstudio::SeeedDevice::new().with_fixed_frames());
     }
-    #[cfg(feature = "device-opta")]
+    #[cfg(feature = "device-nucleo-f446re")]
     {
-        return Box::new(j2534_core::devices::opta::OptaDevice::new());
+        return Box::new(j2534_core::devices::nucleo_f446re::NucleoF446reDevice::new());
     }
     #[cfg(feature = "device-loopback")]
     {
