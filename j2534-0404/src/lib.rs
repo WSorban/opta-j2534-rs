@@ -201,7 +201,7 @@ pub extern "system" fn PassThruOpen(pName: *mut c_void, pDeviceID: *mut u32) -> 
         Ok(Ok(id)) => {
             dbg(&format!("[j2534] PassThruOpen OK id={id}"));
             unsafe {
-                *pDeviceID = id as u32;
+                *pDeviceID = id;
             }
             STATUS_NOERROR
         }
@@ -291,7 +291,7 @@ pub extern "system" fn PassThruConnect(
                 "[j2534] PassThruConnect OK proto={ProtocolID} flags={Flags:#x} baud={BaudRate} ch={id}"
             ));
             unsafe {
-                *pChannelID = id as u32;
+                *pChannelID = id;
             }
             STATUS_NOERROR
         }
@@ -442,7 +442,7 @@ pub extern "system" fn PassThruWriteMsgs(
                 "[j2534] PassThruWriteMsgs OK ch={ChannelID} sent={sent} first=[{preview}]"
             ));
             unsafe {
-                *pNumMsgs = sent as u32;
+                *pNumMsgs = sent;
             }
             STATUS_NOERROR
         }
@@ -473,7 +473,7 @@ pub extern "system" fn PassThruStartPeriodicMsg(
     match result {
         Ok(id) => {
             unsafe {
-                *pMsgID = id as u32;
+                *pMsgID = id;
             }
             STATUS_NOERROR
         }
@@ -563,7 +563,7 @@ pub extern "system" fn PassThruStartMsgFilter(
                  mask=[{mask_hex}] pattern=[{pat_hex}] flow=[{fc_hex}] id={id}"
             ));
             unsafe {
-                *pFilterID = id as u32;
+                *pFilterID = id;
             }
             STATUS_NOERROR
         }
@@ -713,7 +713,7 @@ pub extern "system" fn PassThruIoctl(
                 }
                 Ok(Some(IoctlData::Value(mv))) => {
                     unsafe {
-                        *(pOutput as *mut u32) = mv as u32;
+                        *(pOutput as *mut u32) = mv;
                     }
                     dbg(&format!("[j2534] PassThruIoctl READ_VBATT OK {mv}mV"));
                     STATUS_NOERROR
