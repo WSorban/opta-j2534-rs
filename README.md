@@ -135,9 +135,10 @@ Message filtering is implemented in software — up to 8 simultaneous PASS or BL
 
 - Rust toolchain via [rustup](https://rustup.rs)
 - 32-bit MSVC target (required, see below): `rustup target add i686-pc-windows-msvc`
-- For `device-nucleo-f446re` and `device-tactrix`: a working libusb installation, or let `rusb` build its bundled vendored copy
-- For `device-tactrix` on Windows: the device must be bound to `WinUSB.sys` / `libusbK` / `libusb-win32` (see the Tactrix section above)
+- For `device-nucleo-f446re` and `device-tactrix`: a working libusb installation, or let `rusb` build its bundled vendored copy (`--features rusb-vendored`)
+- **Windows + any libusb-backed device** (`device-tactrix`, `device-nucleo-f446re`): the device must be bound to a libusb-compatible kernel driver — `WinUSB.sys`, `libusbK.sys`, `libusb0.sys`, or UsbDk. The standard tool for doing this is [Zadig](https://zadig.akeo.ie/) — install it, plug in the device, pick the matching USB interface, and switch the driver to **WinUSB**. On Linux/macOS no rebinding is needed.
 - For `device-ftdi-kline`: FTDI's D2XX driver (`libftd2xx`); on Windows that's the standard FTDI VCP/D2XX install
+- For cross-compiling to Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`): install [`cross`](https://github.com/cross-rs/cross) (`cargo install cross`). CI uses cross for all Linux builds — see [Linux builds](#linux-builds) below.
 
 ### Default target: 32-bit Windows
 
@@ -154,6 +155,31 @@ For development or testing on a 64-bit host without needing a spec-compliant DLL
 ```powershell
 cargo build --target x86_64-pc-windows-msvc -p j2534-0404 --features device-seeedstudio
 ```
+
+### Linux builds
+
+The same `j2534-0404` cdylib also builds as a Linux `.so`.  J2534 is a Windows-side standard, but the shim's C ABI is identical on every platform (all integer fields are 32-bit, regardless of `unsigned long` size), so a Linux host that knows how to `dlopen` the library and call the `PassThru*` functions can use it directly.
+
+Linux artifacts are named with the target triple, e.g. `opta_j2534_0404_tactrix-x86_64-unknown-linux-gnu.so`.  The `-gnu` suffix indicates glibc; `-musl` (not currently built) would indicate statically-linked musl libc.
+
+**Minimum glibc: 2.31** — the prebuilt `.so` artifacts shipped from CI are built inside the `cross` Ubuntu 20.04 containers.  Concretely that covers:
+
+| Distro family | Minimum version | glibc |
+|---|---|---|
+| Debian | 11 (Bullseye) | 2.31 |
+| Ubuntu | 20.04 LTS (Focal) | 2.31 |
+| RHEL / Rocky / Alma | 9 | 2.34 |
+| Fedora | 33+ | 2.32+ |
+
+To build a Linux `.so` locally:
+
+```bash
+cargo install cross           # one-time
+cross build -p j2534-0404 --release --features device-tactrix,rusb-vendored --target x86_64-unknown-linux-gnu
+# output: target/x86_64-unknown-linux-gnu/release/libopta_j2534_0404.so
+```
+
+The Rust cdylib output is `libopta_j2534_0404.so` (Unix convention prepends `lib`); CI strips the prefix and adds the device suffix when staging artifacts.  `cargo xtask build --device <name> --target x86_64-unknown-linux-gnu` does the same renaming locally.
 
 ### Using the build tool (recommended)
 

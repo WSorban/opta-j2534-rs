@@ -123,13 +123,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            cross: false
-          - target: aarch64-unknown-linux-gnu
-            cross: true
-          - target: armv7-unknown-linux-gnueabihf
-            cross: true
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - armv7-unknown-linux-gnueabihf
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -138,37 +135,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: build-${{ matrix.target }}
+      # All Linux builds go through `cross`, including native x86_64.  This
+      # pins the build environment (Ubuntu 20.04 → glibc 2.31 minimum) and
+      # provides the cross-compile toolchain for aarch64 / armv7 in one step.
       - name: install cross
-        if: matrix.cross
         uses: taiki-e/install-action@v2
         with:
           tool: cross
-      - name: build j2534-core (native)
-        if: ${{ !matrix.cross }}
-        run: >
-          cargo build
-          -p j2534-core
-          --release
-          --features device-tactrix,rusb-vendored
-          --target ${{ matrix.target }}
-      - name: build j2534-core (cross)
-        if: matrix.cross
+      - name: build opta_j2534_0404 cdylib
         run: >
           cross build
-          -p j2534-core
+          -p j2534-0404
           --release
           --features device-tactrix,rusb-vendored
           --target ${{ matrix.target }}
+      - name: stage flat artifact (strip lib-prefix, add device suffix)
+        run: |
+          mkdir -p artifact
+          cp target/${{ matrix.target }}/release/libopta_j2534_0404.so \
+             artifact/opta_j2534_0404_tactrix.so
       - name: upload linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: j2534-core-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/
+          name: opta-j2534-0404-tactrix-${{ matrix.target }}
+          path: artifact/opta_j2534_0404_tactrix.so
           if-no-files-found: error
-      # The j2534-0404 shim is Windows-only (windows-sys deps + extern "system"
-      # stdcall mapping) — we only verify that j2534-core, which is the
-      # cross-platform portion, builds for these targets.  A Linux-side host
-      # wrapper would slot in alongside the v04.04 / v05.00 shims if needed.
 
   release:
     name: release
@@ -183,18 +174,25 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: stage DLLs with target suffix in filename
+      - name: stage shared libs with target suffix in filename
         run: |
           mkdir -p release
           for dir in artifacts/opta-j2534-0404-tactrix-*/; do
             target="${dir#artifacts/opta-j2534-0404-tactrix-}"
             target="${target%/}"
-            cp "${dir}opta_j2534_0404_tactrix.dll" "release/opta_j2534_0404_tactrix-${target}.dll"
+            for ext in dll so; do
+              src="${dir}opta_j2534_0404_tactrix.${ext}"
+              if [ -f "$src" ]; then
+                cp "$src" "release/opta_j2534_0404_tactrix-${target}.${ext}"
+              fi
+            done
           done
           ls -la release/
       - name: create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release/*.dll
+          files: |
+            release/*.dll
+            release/*.so
           generate_release_notes: true
           fail_on_unmatched_files: true

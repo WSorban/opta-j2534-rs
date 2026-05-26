@@ -175,7 +175,7 @@ fn default_install_dir(target: &Option<String>) -> PathBuf {
 
 fn installed_dll_path(api: &str, device: &str, target: &Option<String>) -> PathBuf {
     let stem = format!("opta_j2534_{}_{}", api.replace('-', "_"), device);
-    default_install_dir(target).join(format!("{stem}.dll"))
+    default_install_dir(target).join(format!("{stem}.{}", dll_extension_for_target(target)))
 }
 
 // ── install task ──────────────────────────────────────────────────────────────
@@ -579,9 +579,44 @@ fn dll_paths(
         None => target_dir.join(profile),
     };
     let pkg_stem = format!("opta_j2534_{}", api.replace('-', "_"));
-    let src = dll_path(&profile_dir, &pkg_stem);
-    let dst = dll_path(&profile_dir, &format!("{pkg_stem}_{device}"));
+    // Unix cdylib outputs are prefixed `lib` by rustc — the destination drops
+    // the prefix so the J2534-side filename is the same on every platform.
+    let src_stem = if is_windows_target(target) {
+        pkg_stem.clone()
+    } else {
+        format!("lib{pkg_stem}")
+    };
+    let src = dll_path_for_target(&profile_dir, &src_stem, target);
+    let dst = dll_path_for_target(&profile_dir, &format!("{pkg_stem}_{device}"), target);
     (src, dst)
+}
+
+fn is_windows_target(target: &Option<String>) -> bool {
+    match target {
+        Some(t) => t.contains("windows"),
+        None => cfg!(target_os = "windows"),
+    }
+}
+
+fn dll_extension_for_target(target: &Option<String>) -> &'static str {
+    match target.as_deref() {
+        Some(t) if t.contains("windows") => "dll",
+        Some(t) if t.contains("apple") || t.contains("darwin") => "dylib",
+        Some(_) => "so",
+        None => {
+            if cfg!(target_os = "windows") {
+                "dll"
+            } else if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            }
+        }
+    }
+}
+
+fn dll_path_for_target(dir: &Path, stem: &str, target: &Option<String>) -> PathBuf {
+    dir.join(format!("{stem}.{}", dll_extension_for_target(target)))
 }
 
 struct BuildOpts {
@@ -677,16 +712,6 @@ fn next(args: &[String], i: usize, flag: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-fn dll_path(dir: &Path, stem: &str) -> PathBuf {
-    let ext = if cfg!(target_os = "windows") {
-        "dll"
-    } else if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    };
-    dir.join(format!("{stem}.{ext}"))
-}
 
 fn cargo() -> Command {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
