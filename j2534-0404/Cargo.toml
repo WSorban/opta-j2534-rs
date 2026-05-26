@@ -12,6 +12,7 @@ device-opta        = ["j2534-core/device-opta"]
 device-seeedstudio = ["j2534-core/device-seeedstudio"]
 device-ftdi-kline  = ["j2534-core/device-ftdi-kline"]
 device-tactrix     = ["j2534-core/device-tactrix"]
+rusb-vendored      = ["j2534-core/rusb-vendored"]
 
 [dependencies]
 j2534-core = { path = "../j2534-core" }

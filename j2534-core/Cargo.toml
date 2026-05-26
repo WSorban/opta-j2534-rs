@@ -18,6 +18,12 @@ _transport-usb    = []
 _transport-serial = ["dep:serialport"]
 _transport-tcp    = []
 
+# Opt-in: build libusb-1.0 from bundled C source instead of linking the system
+# library.  Adds ~1 minute to the first build but removes the system-libusb
+# install requirement.  Used in CI for cross-compile targets that don't have
+# a prebuilt libusb available.
+rusb-vendored = ["rusb/vendored"]
+
 [dependencies]
 rusb       = { version = "0.9", optional = true }
 serialport = { version = "4",   optional = true }

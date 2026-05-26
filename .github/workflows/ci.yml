@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy-x86_64-pc-windows-msvc
+      - name: clippy (tactrix v04.04 shim)
+        run: >
+          cargo clippy
+          -p j2534-0404
+          --target x86_64-pc-windows-msvc
+          --features device-tactrix,rusb-vendored
+          --release
+          --
+          -D warnings
+
+  test:
+    name: parser tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-x86_64-unknown-linux-gnu
+      - name: tactrix protocol unit tests
+        run: >
+          cargo test
+          -p j2534-core
+          --features device-tactrix,rusb-vendored
+          --lib
+          devices::tactrix::protocol
+
+  build-windows:
+    name: build-windows ${{ matrix.target }}
+    needs: [fmt, clippy, test]
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - i686-pc-windows-msvc       # 32-bit, the spec-compliant J2534 target
+          - x86_64-pc-windows-msvc     # 64-bit for development / 64-bit hosts
+          - aarch64-pc-windows-msvc    # Windows on ARM64 (Surface Pro X etc.)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.target }}
+      - name: build j2534_0404_tactrix.dll
+        run: >
+          cargo build
+          -p j2534-0404
+          --release
+          --features device-tactrix,rusb-vendored
+          --target ${{ matrix.target }}
+      - name: rename to device-named output
+        shell: pwsh
+        run: |
+          $src = "target\${{ matrix.target }}\release\j2534_0404.dll"
+          $dst = "target\${{ matrix.target }}\release\j2534_0404_tactrix.dll"
+          Copy-Item $src $dst -Force
+          Get-Item $dst | Format-List Name, Length, FullName
+      - name: upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: j2534_0404_tactrix-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/j2534_0404_tactrix.dll
+          if-no-files-found: error
+
+  build-linux:
+    name: build-linux ${{ matrix.target }}
+    needs: [fmt, clippy, test]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            cross: true
+          - target: armv7-unknown-linux-gnueabihf
+            cross: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.target }}
+      - name: install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: build j2534-core (native)
+        if: ${{ !matrix.cross }}
+        run: >
+          cargo build
+          -p j2534-core
+          --release
+          --features device-tactrix,rusb-vendored
+          --target ${{ matrix.target }}
+      - name: build j2534-core (cross)
+        if: matrix.cross
+        run: >
+          cross build
+          -p j2534-core
+          --release
+          --features device-tactrix,rusb-vendored
+          --target ${{ matrix.target }}
+      # The j2534-0404 shim is Windows-only (windows-sys deps + extern "system"
+      # stdcall mapping) — we only verify that j2534-core, which is the
+      # cross-platform portion, builds for these targets.  A Linux-side host
+      # wrapper would slot in alongside the v04.04 / v05.00 shims if needed.
+
+  release:
+    name: release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: stage DLLs with target suffix in filename
+        run: |
+          mkdir -p release
+          for dir in artifacts/j2534_0404_tactrix-*/; do
+            target="${dir#artifacts/j2534_0404_tactrix-}"
+            target="${target%/}"
+            cp "${dir}j2534_0404_tactrix.dll" "release/j2534_0404_tactrix-${target}.dll"
+          done
+          ls -la release/
+      - name: create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.dll
+          generate_release_notes: true
+          fail_on_unmatched_files: true
