@@ -15,10 +15,10 @@
 //! Every device module also exposes a `META` constant of type [`DeviceMeta`]
 //! — installer/build tooling reads these without enabling any device feature.
 
+pub mod ftdikline;
 pub mod loopback;
 pub mod nucleo_f446re;
 pub mod seeedstudio;
-pub mod ftdikline;
 pub mod tactrix;
 
 // ── Device metadata ──────────────────────────────────────────────────────────
