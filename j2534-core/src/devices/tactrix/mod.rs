@@ -32,8 +32,8 @@
 mod protocol;
 
 pub use protocol::{
-    parse_frame, PacketKind, ParseError, TactrixFrame, PROTO_CAN, PROTO_ISO14230, PROTO_ISO15765,
-    PROTO_ISO9141,
+    PROTO_CAN, PROTO_ISO9141, PROTO_ISO14230, PROTO_ISO15765, PacketKind, ParseError, TactrixFrame,
+    parse_frame,
 };
 
 use std::collections::HashMap;
@@ -253,10 +253,7 @@ impl TactrixDevice {
         }
     }
 
-    fn wait_for_fast_init_ack(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<(u8, u32), DeviceError> {
+    fn wait_for_fast_init_ack(&mut self, timeout: Duration) -> Result<(u8, u32), DeviceError> {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -521,7 +518,10 @@ impl Device for TactrixDevice {
                         // continue reading the actual response.
                     }
                     TactrixFrame::Data {
-                        kind: PacketKind::TxLoopback | PacketKind::TxLoopbackStart | PacketKind::LoopbackEnd,
+                        kind:
+                            PacketKind::TxLoopback
+                            | PacketKind::TxLoopbackStart
+                            | PacketKind::LoopbackEnd,
                         ..
                     } => {
                         // Loopback frames — caller did not ask for these by
@@ -607,11 +607,7 @@ impl Device for TactrixDevice {
         Err(DeviceError::NotSupported)
     }
 
-    fn start_msg_filter(
-        &mut self,
-        channel_id: u32,
-        filter: &Filter,
-    ) -> Result<u32, DeviceError> {
+    fn start_msg_filter(&mut self, channel_id: u32, filter: &Filter) -> Result<u32, DeviceError> {
         let ch = self.channel_mut(channel_id)?;
         let wire = ch.wire_id;
         let protocol_id = ch.protocol_id;
@@ -621,10 +617,12 @@ impl Device for TactrixDevice {
             1 => FILTER_TYPE_PASS,
             2 => FILTER_TYPE_BLOCK,
             3 => FILTER_TYPE_FLOW_CONTROL,
-            _ => return Err(DeviceError::InvalidParam {
-                param: 0,
-                value: filter.filter_type,
-            }),
+            _ => {
+                return Err(DeviceError::InvalidParam {
+                    param: 0,
+                    value: filter.filter_type,
+                });
+            }
         };
 
         // Wire format: `atf<ch> <type> <txflags> <data_size>\r\n<mask><pattern>[<flow>]`
@@ -635,15 +633,18 @@ impl Device for TactrixDevice {
         };
         let data_size = filter.mask.data.len();
         if data_size == 0 || data_size != filter.pattern.data.len() {
-            return Err(DeviceError::InvalidParam { param: 1, value: data_size as u32 });
+            return Err(DeviceError::InvalidParam {
+                param: 1,
+                value: data_size as u32,
+            });
         }
         if filter_type_byte == FILTER_TYPE_FLOW_CONTROL {
             // Flow control filter must supply a flow_control message of the
             // same data_size — typically 4 bytes (CAN ID).
-            let fc = filter.flow_control.as_ref().ok_or(DeviceError::InvalidParam {
-                param: 2,
-                value: 0,
-            })?;
+            let fc = filter
+                .flow_control
+                .as_ref()
+                .ok_or(DeviceError::InvalidParam { param: 2, value: 0 })?;
             if fc.data.len() != data_size {
                 return Err(DeviceError::InvalidParam {
                     param: 2,
@@ -660,10 +661,10 @@ impl Device for TactrixDevice {
         buf.extend_from_slice(header.as_bytes());
         buf.extend_from_slice(&filter.mask.data);
         buf.extend_from_slice(&filter.pattern.data);
-        if filter_type_byte == FILTER_TYPE_FLOW_CONTROL {
-            if let Some(fc) = filter.flow_control.as_ref() {
-                buf.extend_from_slice(&fc.data);
-            }
+        if filter_type_byte == FILTER_TYPE_FLOW_CONTROL
+            && let Some(fc) = filter.flow_control.as_ref()
+        {
+            buf.extend_from_slice(&fc.data);
         }
 
         self.send(&buf, HANDSHAKE_TIMEOUT)?;
@@ -832,10 +833,7 @@ impl Device for TactrixDevice {
                     let ch = self.channel_mut(control_target)?;
                     ch.config
                         .iter()
-                        .map(|(&parameter, &value)| crate::types::ConfigParam {
-                            parameter,
-                            value,
-                        })
+                        .map(|(&parameter, &value)| crate::types::ConfigParam { parameter, value })
                         .collect()
                 };
                 for p in &cached {
@@ -909,7 +907,7 @@ impl Device for TactrixDevice {
             name: "Tactrix Openport 2.0".to_owned(),
             available: 1,
             dll_fw_status: 0,
-            connect_media: 2, // wired
+            connect_media: 2,          // wired
             connect_speed: 12_000_000, // USB FS
             signal_quality: 0xFFFF_FFFF,
             signal_strength: 0xFFFF_FFFF,
@@ -1017,7 +1015,11 @@ fn trace(msg: &str) {
     }
     if let Ok(temp) = std::env::var("TEMP") {
         let path = format!(r"{temp}\j2534-0404.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
             let _ = writeln!(f, "{line}");
         }
     }

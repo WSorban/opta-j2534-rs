@@ -145,7 +145,10 @@ fn parse_ascii_analog_reading(raw: &[u8]) -> Result<(usize, TactrixFrame), Parse
     let body = trimmed.strip_prefix("arr").unwrap_or(trimmed).trim_start();
     let mut parts = body.split_ascii_whitespace();
     let pin = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
-    let millivolts = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let millivolts = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
     Ok((lf + 1, TactrixFrame::AnalogReading { pin, millivolts }))
 }
 
@@ -160,10 +163,7 @@ fn parse_ascii_fast_init_ack(raw: &[u8]) -> Result<(usize, TactrixFrame), ParseE
     // `ary<channel> <len>` — channel digit immediately follows `ary`, then a
     // space, then the length.
     let mut chars = body.trim_start().split_ascii_whitespace();
-    let channel = chars
-        .next()
-        .and_then(|s| s.parse::<u8>().ok())
-        .unwrap_or(0);
+    let channel = chars.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
     let len = chars
         .next()
         .and_then(|s| s.parse::<u32>().ok())
@@ -306,11 +306,7 @@ mod tests {
 
     #[test]
     fn parses_k_line_norm_msg_without_timestamp() {
-        let raw = &[
-            b'a', b'r', 0x33, 0x06,
-            0x00,
-            0x80, 0xF0, 0x10, 0x01, 0xFF,
-        ];
+        let raw = &[b'a', b'r', 0x33, 0x06, 0x00, 0x80, 0xF0, 0x10, 0x01, 0xFF];
         let (consumed, frame) = parse_frame(raw).unwrap();
         assert_eq!(consumed, raw.len());
         match frame {
@@ -332,10 +328,7 @@ mod tests {
     #[test]
     fn parses_can_norm_msg_with_timestamp() {
         let raw = &[
-            b'a', b'r', 0x35, 0x0A,
-            0x00,
-            0x00, 0x01, 0x02, 0x03,
-            0x80, 0xF0, 0x10, 0x01, 0xFF,
+            b'a', b'r', 0x35, 0x0A, 0x00, 0x00, 0x01, 0x02, 0x03, 0x80, 0xF0, 0x10, 0x01, 0xFF,
         ];
         let (consumed, frame) = parse_frame(raw).unwrap();
         assert_eq!(consumed, raw.len());
@@ -382,7 +375,10 @@ mod tests {
 
     #[test]
     fn bad_start_marker() {
-        assert_eq!(parse_frame(b"xx\r\n").unwrap_err(), ParseError::BadStartMarker);
+        assert_eq!(
+            parse_frame(b"xx\r\n").unwrap_err(),
+            ParseError::BadStartMarker
+        );
     }
 
     #[test]
@@ -398,7 +394,12 @@ mod tests {
         let raw = b"are\r\n";
         let (consumed, frame) = parse_frame(raw).unwrap();
         assert_eq!(consumed, 5);
-        assert_eq!(frame, TactrixFrame::Error { info: String::new() });
+        assert_eq!(
+            frame,
+            TactrixFrame::Error {
+                info: String::new()
+            }
+        );
     }
 
     #[test]
@@ -408,7 +409,9 @@ mod tests {
         assert_eq!(consumed, raw.len());
         assert_eq!(
             frame,
-            TactrixFrame::Error { info: "bad command".into() }
+            TactrixFrame::Error {
+                info: "bad command".into()
+            }
         );
     }
 
@@ -451,7 +454,10 @@ mod tests {
         assert_eq!(consumed, raw.len());
         assert_eq!(
             frame,
-            TactrixFrame::AnalogReading { pin: 16, millivolts: 13782 }
+            TactrixFrame::AnalogReading {
+                pin: 16,
+                millivolts: 13782
+            }
         );
     }
 

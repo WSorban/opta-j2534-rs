@@ -36,26 +36,37 @@ pub struct OptaDevice {
 
 impl OptaDevice {
     pub fn new() -> Self {
-        Self { transport: None, last_error: String::new() }
+        Self {
+            transport: None,
+            last_error: String::new(),
+        }
     }
 }
 
 impl Default for OptaDevice {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Device for OptaDevice {
     fn open(&mut self, _name: Option<&str>) -> Result<u32, DeviceError> {
         let t = UsbBulkTransport::open(
-            OPTA_VID, OPTA_PID, OPTA_INTERFACE,
-            OPTA_EP_OUT, OPTA_EP_IN, USB_TIMEOUT,
+            OPTA_VID,
+            OPTA_PID,
+            OPTA_INTERFACE,
+            OPTA_EP_OUT,
+            OPTA_EP_IN,
+            USB_TIMEOUT,
         )?;
         self.transport = Some(t);
         Ok(DEVICE_ID)
     }
 
     fn close(&mut self, device_id: u32) -> Result<(), DeviceError> {
-        if device_id != DEVICE_ID { return Err(DeviceError::InvalidDeviceId); }
+        if device_id != DEVICE_ID {
+            return Err(DeviceError::InvalidDeviceId);
+        }
         self.transport = None;
         Ok(())
     }
@@ -108,11 +119,7 @@ impl Device for OptaDevice {
         Err(DeviceError::NotConnected)
     }
 
-    fn start_msg_filter(
-        &mut self,
-        _channel_id: u32,
-        _filter: &Filter,
-    ) -> Result<u32, DeviceError> {
+    fn start_msg_filter(&mut self, _channel_id: u32, _filter: &Filter) -> Result<u32, DeviceError> {
         Err(DeviceError::NotConnected)
     }
 
@@ -143,7 +150,9 @@ impl Device for OptaDevice {
         })
     }
 
-    fn get_last_error(&self) -> String { self.last_error.clone() }
+    fn get_last_error(&self) -> String {
+        self.last_error.clone()
+    }
 
     fn ioctl(
         &mut self,

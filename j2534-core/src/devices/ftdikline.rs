@@ -21,22 +21,26 @@
 //! `echo_pending`.  The next `read_msgs` call discards exactly that many bytes
 //! from the head of the receive stream before delivering data to the application.
 
-use std::sync::{mpsc, Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 use crate::backends::serial::SerialTransport;
 use crate::device::Device;
 use crate::error::DeviceError;
-use crate::transport::Transport;
 use crate::error::TransportError;
+use crate::transport::Transport;
 use crate::types::{Filter, IoctlData, Msg, ProgrammingTarget, VersionInfo};
 
 // ── J2534 constants ───────────────────────────────────────────────────────────
 
-const PROTOCOL_ISO9141:  u32 = 0x03;
+const PROTOCOL_ISO9141: u32 = 0x03;
 const PROTOCOL_ISO14230: u32 = 0x04;
-const PASS_FILTER:       u32 = 0x00000001;
-const BLOCK_FILTER:      u32 = 0x00000002;
+const PASS_FILTER: u32 = 0x00000001;
+const BLOCK_FILTER: u32 = 0x00000002;
 
 // ── Hardware / transport constants ────────────────────────────────────────────
 
@@ -46,14 +50,14 @@ const DEFAULT_BAUD: u32 = 10_400;
 const SERIAL_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_FILTERS: usize = 8;
 
-const DEVICE_ID:  u32 = 1;
+const DEVICE_ID: u32 = 1;
 const CHANNEL_ID: u32 = 1;
 const DLL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const IOCTL_GET_CONFIG:     u32 = 0x01;
-const IOCTL_SET_CONFIG:     u32 = 0x02;
+const IOCTL_GET_CONFIG: u32 = 0x01;
+const IOCTL_SET_CONFIG: u32 = 0x02;
 const IOCTL_FIVE_BAUD_INIT: u32 = 0x04;
-const IOCTL_FAST_INIT:      u32 = 0x05;
+const IOCTL_FAST_INIT: u32 = 0x05;
 
 // ── Port discovery ────────────────────────────────────────────────────────────
 
@@ -66,8 +70,8 @@ fn find_ftdi_ports() -> Vec<String> {
 #[derive(Clone)]
 struct KlineFilter {
     filter_type: u32,
-    mask:        Vec<u8>,
-    pattern:     Vec<u8>,
+    mask: Vec<u8>,
+    pattern: Vec<u8>,
 }
 
 /// Returns `true` if `data` should be delivered to the application.
@@ -76,15 +80,17 @@ struct KlineFilter {
 /// `data`.  BLOCK_FILTERs take priority; at least one PASS_FILTER must match
 /// and no BLOCK_FILTER may match.  Empty filter list → block everything.
 fn passes_filters(data: &[u8], filters: &[(u32, KlineFilter)]) -> bool {
-    if filters.is_empty() { return false; }
+    if filters.is_empty() {
+        return false;
+    }
     let mut any_pass = false;
     for (_, f) in filters {
         let len = f.mask.len().min(f.pattern.len()).min(data.len());
         let hit = (0..len).all(|i| (data[i] & f.mask[i]) == (f.pattern[i] & f.mask[i]));
         match f.filter_type {
             BLOCK_FILTER if hit => return false,
-            PASS_FILTER  if hit => any_pass = true,
-            _                   => {}
+            PASS_FILTER if hit => any_pass = true,
+            _ => {}
         }
     }
     any_pass
@@ -94,13 +100,23 @@ fn passes_filters(data: &[u8], filters: &[(u32, KlineFilter)]) -> bool {
 
 struct RxBuf {
     data: Vec<u8>,
-    pos:  usize,
+    pos: usize,
 }
 
 impl RxBuf {
-    fn new() -> Self { Self { data: Vec::with_capacity(256), pos: 0 } }
-    fn clear(&mut self) { self.data.clear(); self.pos = 0; }
-    fn available(&self) -> usize { self.data.len() - self.pos }
+    fn new() -> Self {
+        Self {
+            data: Vec::with_capacity(256),
+            pos: 0,
+        }
+    }
+    fn clear(&mut self) {
+        self.data.clear();
+        self.pos = 0;
+    }
+    fn available(&self) -> usize {
+        self.data.len() - self.pos
+    }
 
     fn skip(&mut self, n: usize) {
         self.pos = (self.pos + n).min(self.data.len());
@@ -121,7 +137,6 @@ impl RxBuf {
     }
 }
 
-
 // ── Echo drain ────────────────────────────────────────────────────────────────
 
 /// Discards `needed` bytes from the RX stream — the K-Line loopback echo of
@@ -135,13 +150,19 @@ fn drain_echo(needed: usize, buf: &mut RxBuf, rx: &mpsc::Receiver<Vec<u8>>) {
             buf.skip(drop_n);
             remaining -= drop_n;
         }
-        if remaining == 0 { break; }
+        if remaining == 0 {
+            break;
+        }
         let wait = deadline.saturating_duration_since(Instant::now());
-        if wait.is_zero() { break; }
+        if wait.is_zero() {
+            break;
+        }
         match rx.recv_timeout(wait) {
             Ok(chunk) => {
                 buf.extend(&chunk);
-                while let Ok(c) = rx.try_recv() { buf.extend(&c); }
+                while let Ok(c) = rx.try_recv() {
+                    buf.extend(&c);
+                }
             }
             Err(_) => break,
         }
@@ -154,21 +175,29 @@ fn drain_echo(needed: usize, buf: &mut RxBuf, rx: &mpsc::Receiver<Vec<u8>>) {
 /// for the first byte if the buffer is empty.  Returns `None` on timeout.
 fn recv_kline_msg(
     protocol_id: u32,
-    buf:         &mut RxBuf,
-    rx:          &mpsc::Receiver<Vec<u8>>,
-    deadline:    Option<Instant>,
+    buf: &mut RxBuf,
+    rx: &mpsc::Receiver<Vec<u8>>,
+    deadline: Option<Instant>,
 ) -> Result<Option<Msg>, DeviceError> {
-    while let Ok(chunk) = rx.try_recv() { buf.extend(&chunk); }
+    while let Ok(chunk) = rx.try_recv() {
+        buf.extend(&chunk);
+    }
 
     if buf.available() > 0 {
         let data = buf.take_available();
-        return Ok(Some(Msg { protocol_id, data, ..Default::default() }));
+        return Ok(Some(Msg {
+            protocol_id,
+            data,
+            ..Default::default()
+        }));
     }
 
     let wait = match deadline {
         Some(d) => {
             let now = Instant::now();
-            if now >= d { return Ok(None); }
+            if now >= d {
+                return Ok(None);
+            }
             d.duration_since(now).min(SERIAL_TIMEOUT)
         }
         None => return Ok(None),
@@ -177,10 +206,16 @@ fn recv_kline_msg(
     match rx.recv_timeout(wait) {
         Ok(chunk) => {
             buf.extend(&chunk);
-            while let Ok(c) = rx.try_recv() { buf.extend(&c); }
+            while let Ok(c) = rx.try_recv() {
+                buf.extend(&c);
+            }
             if buf.available() > 0 {
                 let data = buf.take_available();
-                return Ok(Some(Msg { protocol_id, data, ..Default::default() }));
+                return Ok(Some(Msg {
+                    protocol_id,
+                    data,
+                    ..Default::default()
+                }));
             }
             Ok(None)
         }
@@ -198,7 +233,7 @@ fn read_byte(t: &mut SerialTransport) -> Result<u8, DeviceError> {
             Ok(1) => return Ok(b[0]),
             Ok(_) => {}
             Err(TransportError::Timeout) => {
-                return Err(DeviceError::Internal("K-Line init timeout".to_owned()))
+                return Err(DeviceError::Internal("K-Line init timeout".to_owned()));
             }
             Err(e) => return Err(DeviceError::Transport(e)),
         }
@@ -220,7 +255,11 @@ fn do_five_baud_init(t: &mut SerialTransport, addr: u8) -> Result<[u8; 2], Devic
     t.set_break()?;
     std::thread::sleep(Duration::from_millis(200)); // start bit (LOW)
     for i in 0..8u8 {
-        if (addr >> i) & 1 == 0 { t.set_break()? } else { t.clear_break()? }
+        if (addr >> i) & 1 == 0 {
+            t.set_break()?
+        } else {
+            t.clear_break()?
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
     t.clear_break()?;
@@ -235,9 +274,9 @@ fn do_five_baud_init(t: &mut SerialTransport, addr: u8) -> Result<[u8; 2], Devic
     let sync = read_byte(t)?;
     if sync != 0x55 {
         let _ = t.set_timeout(SERIAL_TIMEOUT);
-        return Err(DeviceError::Internal(
-            format!("5-baud init: expected 0x55 sync, got 0x{sync:02X}"),
-        ));
+        return Err(DeviceError::Internal(format!(
+            "5-baud init: expected 0x55 sync, got 0x{sync:02X}"
+        )));
     }
     let kb1 = read_byte(t)?;
     let kb2 = read_byte(t)?;
@@ -264,11 +303,11 @@ fn do_five_baud_init(t: &mut SerialTransport, addr: u8) -> Result<[u8; 2], Devic
 /// The VCP port must already be closed (transport dropped) before calling.
 /// Returns `(keyword_bytes, reopened_transport)`.
 fn do_fast_init_bitbang(
-    port_name:   &str,
-    baud:        u32,
-    wakeup:      &[u8],
-    tinil_ms:    u64,
-    twup_ms:     u64,
+    port_name: &str,
+    baud: u32,
+    wakeup: &[u8],
+    tinil_ms: u64,
+    twup_ms: u64,
     ftdi_serial: Option<&str>,
 ) -> Result<Vec<u8>, DeviceError> {
     use libftd2xx::{BitMode, Ftdi, FtdiCommon};
@@ -278,30 +317,25 @@ fn do_fast_init_bitbang(
         Some(s) => Ftdi::with_serial_number(s).map_err(|e| {
             DeviceError::Internal(format!("FTDI D2XX open (serial {s}) failed: {e:?}"))
         })?,
-        None => Ftdi::new().map_err(|e| {
-            DeviceError::Internal(format!("FTDI D2XX open failed: {e:?}"))
-        })?,
+        None => Ftdi::new()
+            .map_err(|e| DeviceError::Internal(format!("FTDI D2XX open failed: {e:?}")))?,
     };
 
     // Reduce latency timer to 1 ms so pin writes reach the chip promptly.
-    ft.set_latency_timer(Duration::from_millis(1)).map_err(|e| {
-        DeviceError::Internal(format!("FTDI set_latency_timer failed: {e:?}"))
-    })?;
+    ft.set_latency_timer(Duration::from_millis(1))
+        .map_err(|e| DeviceError::Internal(format!("FTDI set_latency_timer failed: {e:?}")))?;
 
     // Async bit-bang mode: all 8 pins as outputs (mask = 0xFF).
-    ft.set_bit_mode(0xFF, BitMode::AsyncBitbang).map_err(|e| {
-        DeviceError::Internal(format!("FTDI set_bit_mode failed: {e:?}"))
-    })?;
+    ft.set_bit_mode(0xFF, BitMode::AsyncBitbang)
+        .map_err(|e| DeviceError::Internal(format!("FTDI set_bit_mode failed: {e:?}")))?;
 
     // TXD = bit 0.  LOW = 0x00, HIGH = 0xFF.
-    ft.write_all(&[0x00]).map_err(|e| {
-        DeviceError::Internal(format!("FTDI write LOW failed: {e:?}"))
-    })?;
+    ft.write_all(&[0x00])
+        .map_err(|e| DeviceError::Internal(format!("FTDI write LOW failed: {e:?}")))?;
     std::thread::sleep(Duration::from_millis(tinil_ms));
 
-    ft.write_all(&[0xFF]).map_err(|e| {
-        DeviceError::Internal(format!("FTDI write HIGH failed: {e:?}"))
-    })?;
+    ft.write_all(&[0xFF])
+        .map_err(|e| DeviceError::Internal(format!("FTDI write HIGH failed: {e:?}")))?;
     std::thread::sleep(Duration::from_millis(twup_ms));
 
     // Reset to UART mode before closing.
@@ -312,8 +346,8 @@ fn do_fast_init_bitbang(
     std::thread::sleep(Duration::from_millis(20));
 
     // Reopen as serial port, send wakeup, read response.
-    let mut t = SerialTransport::open(port_name, baud, SERIAL_TIMEOUT)
-        .map_err(DeviceError::Transport)?;
+    let mut t =
+        SerialTransport::open(port_name, baud, SERIAL_TIMEOUT).map_err(DeviceError::Transport)?;
 
     let _ = t.clear_input_buffer();
 
@@ -351,79 +385,90 @@ fn do_fast_init_bitbang(
 // ── Channel state ─────────────────────────────────────────────────────────────
 
 struct KlineChannel {
-    protocol_id:    u32,
-    filters:        Vec<(u32, KlineFilter)>,
+    protocol_id: u32,
+    filters: Vec<(u32, KlineFilter)>,
     next_filter_id: u32,
 }
 
 // ── Device ────────────────────────────────────────────────────────────────────
 
 pub struct FtdiKlineDevice {
-    port_name:    String,
+    port_name: String,
     /// FTDI USB serial number resolved at open() time, used by D2XX bit-bang
     /// to open the exact device regardless of enumeration order.
-    ftdi_serial:  Option<String>,
-    transport:    Option<SerialTransport>,
-    channel:      Option<KlineChannel>,
-    last_error:   String,
-    rx_buf:       RxBuf,
-    rx_chan:      Option<mpsc::Receiver<Vec<u8>>>,
-    rx_thread:    Option<std::thread::JoinHandle<()>>,
-    rx_stop:      Option<Arc<AtomicBool>>,
+    ftdi_serial: Option<String>,
+    transport: Option<SerialTransport>,
+    channel: Option<KlineChannel>,
+    last_error: String,
+    rx_buf: RxBuf,
+    rx_chan: Option<mpsc::Receiver<Vec<u8>>>,
+    rx_thread: Option<std::thread::JoinHandle<()>>,
+    rx_stop: Option<Arc<AtomicBool>>,
     current_baud: u32,
 }
 
 impl FtdiKlineDevice {
     pub fn new() -> Self {
         Self {
-            port_name:    String::new(),
-            ftdi_serial:  None,
-            transport:    None,
-            channel:      None,
-            last_error:   String::new(),
-            rx_buf:       RxBuf::new(),
-            rx_chan:      None,
-            rx_thread:    None,
-            rx_stop:      None,
+            port_name: String::new(),
+            ftdi_serial: None,
+            transport: None,
+            channel: None,
+            last_error: String::new(),
+            rx_buf: RxBuf::new(),
+            rx_chan: None,
+            rx_thread: None,
+            rx_stop: None,
             current_baud: 0,
         }
     }
 
     pub fn with_port(port: impl Into<String>) -> Self {
-        Self { port_name: port.into(), ..Self::new() }
+        Self {
+            port_name: port.into(),
+            ..Self::new()
+        }
     }
 
     fn open_serial(&mut self, baud: u32) -> Result<(), DeviceError> {
         // Signal any running reader thread to stop, then join it.
-        if let Some(flag) = self.rx_stop.take() { flag.store(true, Ordering::Relaxed); }
+        if let Some(flag) = self.rx_stop.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         drop(self.rx_chan.take());
-        if let Some(h) = self.rx_thread.take() { let _ = h.join(); }
+        if let Some(h) = self.rx_thread.take() {
+            let _ = h.join();
+        }
         self.transport = None;
         self.rx_buf.clear();
 
         let t = SerialTransport::open(&self.port_name, baud, SERIAL_TIMEOUT)?;
         let (rx, handle, stop) = t.spawn_reader().map_err(DeviceError::Transport)?;
-        self.transport    = Some(t);
-        self.rx_chan      = Some(rx);
-        self.rx_thread    = Some(handle);
-        self.rx_stop      = Some(stop);
+        self.transport = Some(t);
+        self.rx_chan = Some(rx);
+        self.rx_thread = Some(handle);
+        self.rx_stop = Some(stop);
         self.current_baud = baud;
         Ok(())
     }
 
     fn stop_reader(&mut self) {
-        if let Some(flag) = self.rx_stop.take() { flag.store(true, Ordering::Relaxed); }
+        if let Some(flag) = self.rx_stop.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         drop(self.rx_chan.take());
-        if let Some(h) = self.rx_thread.take() { let _ = h.join(); }
+        if let Some(h) = self.rx_thread.take() {
+            let _ = h.join();
+        }
         self.rx_buf.clear();
     }
 
     fn start_reader(&mut self) {
         if let Some(t) = &self.transport {
             if let Ok((rx, handle, stop)) = t.spawn_reader() {
-                self.rx_chan   = Some(rx);
+                self.rx_chan = Some(rx);
                 self.rx_thread = Some(handle);
-                self.rx_stop   = Some(stop);
+                self.rx_stop = Some(stop);
             }
         }
     }
@@ -484,19 +529,25 @@ impl Device for FtdiKlineDevice {
             }
             crate::discover::select_port(&ports)?
         };
-        self.port_name   = port;
+        self.port_name = port;
         self.ftdi_serial = crate::discover::port_to_ftdi_serial(&self.port_name);
         self.open_serial(DEFAULT_BAUD)?;
         Ok(DEVICE_ID)
     }
 
     fn close(&mut self, device_id: u32) -> Result<(), DeviceError> {
-        if device_id != DEVICE_ID { return Err(DeviceError::InvalidDeviceId); }
+        if device_id != DEVICE_ID {
+            return Err(DeviceError::InvalidDeviceId);
+        }
         self.channel = None;
-        if let Some(flag) = self.rx_stop.take() { flag.store(true, Ordering::Relaxed); }
+        if let Some(flag) = self.rx_stop.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         drop(self.rx_chan.take());
-        if let Some(h) = self.rx_thread.take() { let _ = h.join(); }
-        self.transport    = None;
+        if let Some(h) = self.rx_thread.take() {
+            let _ = h.join();
+        }
+        self.transport = None;
         self.current_baud = 0;
         Ok(())
     }
@@ -514,18 +565,22 @@ impl Device for FtdiKlineDevice {
         if protocol_id != PROTOCOL_ISO9141 && protocol_id != PROTOCOL_ISO14230 {
             return Err(DeviceError::InvalidProtocolId);
         }
-        if self.channel.is_some() { return Err(DeviceError::ExceededLimit); }
+        if self.channel.is_some() {
+            return Err(DeviceError::ExceededLimit);
+        }
 
         if baud_rate != self.current_baud {
             self.open_serial(baud_rate)?;
         } else {
-            if let Some(rx) = &self.rx_chan { while rx.try_recv().is_ok() {} }
+            if let Some(rx) = &self.rx_chan {
+                while rx.try_recv().is_ok() {}
+            }
             self.rx_buf.clear();
         }
 
         self.channel = Some(KlineChannel {
             protocol_id,
-            filters:        Vec::new(),
+            filters: Vec::new(),
             next_filter_id: 1,
         });
         Ok(CHANNEL_ID)
@@ -548,13 +603,17 @@ impl Device for FtdiKlineDevice {
         if channel_id != CHANNEL_ID || self.channel.is_none() {
             return Err(DeviceError::InvalidChannelId);
         }
-        if self.transport.is_none() { return Err(DeviceError::NotConnected); }
+        if self.transport.is_none() {
+            return Err(DeviceError::NotConnected);
+        }
 
         let rx_chan = self.rx_chan.as_ref().ok_or(DeviceError::NotConnected)?;
         let ch = self.channel.as_mut().unwrap();
 
         let mut msgs = Vec::new();
-        if count == 0 { return Ok(msgs); }
+        if count == 0 {
+            return Ok(msgs);
+        }
 
         let protocol_id = ch.protocol_id;
         let filters = &ch.filters;
@@ -566,11 +625,21 @@ impl Device for FtdiKlineDevice {
         };
 
         loop {
-            if msgs.len() >= count as usize { break; }
-            if let Some(d) = deadline { if Instant::now() >= d { break; } }
+            if msgs.len() >= count as usize {
+                break;
+            }
+            if let Some(d) = deadline {
+                if Instant::now() >= d {
+                    break;
+                }
+            }
 
             match recv_kline_msg(protocol_id, &mut self.rx_buf, rx_chan, deadline)? {
-                None => { if deadline.is_none() { break; } }
+                None => {
+                    if deadline.is_none() {
+                        break;
+                    }
+                }
                 Some(msg) => {
                     if passes_filters(&msg.data, filters) {
                         msgs.push(msg);
@@ -593,8 +662,8 @@ impl Device for FtdiKlineDevice {
         }
 
         let transport = self.transport.as_mut().ok_or(DeviceError::NotConnected)?;
-        let rx_chan   = self.rx_chan.as_ref().ok_or(DeviceError::NotConnected)?;
-        let rx_buf    = &mut self.rx_buf;
+        let rx_chan = self.rx_chan.as_ref().ok_or(DeviceError::NotConnected)?;
+        let rx_buf = &mut self.rx_buf;
 
         let mut sent = 0u32;
         for msg in msgs {
@@ -619,35 +688,42 @@ impl Device for FtdiKlineDevice {
         Err(DeviceError::NotSupported)
     }
 
-    fn start_msg_filter(
-        &mut self,
-        channel_id: u32,
-        filter: &Filter,
-    ) -> Result<u32, DeviceError> {
-        if channel_id != CHANNEL_ID { return Err(DeviceError::InvalidChannelId); }
+    fn start_msg_filter(&mut self, channel_id: u32, filter: &Filter) -> Result<u32, DeviceError> {
+        if channel_id != CHANNEL_ID {
+            return Err(DeviceError::InvalidChannelId);
+        }
         let ch = self.channel.as_mut().ok_or(DeviceError::InvalidChannelId)?;
 
         if filter.filter_type != PASS_FILTER && filter.filter_type != BLOCK_FILTER {
             return Err(DeviceError::NotSupported);
         }
-        if ch.filters.len() >= MAX_FILTERS { return Err(DeviceError::ExceededLimit); }
+        if ch.filters.len() >= MAX_FILTERS {
+            return Err(DeviceError::ExceededLimit);
+        }
 
         let id = ch.next_filter_id;
         ch.next_filter_id += 1;
-        ch.filters.push((id, KlineFilter {
-            filter_type: filter.filter_type,
-            mask:        filter.mask.data.clone(),
-            pattern:     filter.pattern.data.clone(),
-        }));
+        ch.filters.push((
+            id,
+            KlineFilter {
+                filter_type: filter.filter_type,
+                mask: filter.mask.data.clone(),
+                pattern: filter.pattern.data.clone(),
+            },
+        ));
         Ok(id)
     }
 
     fn stop_msg_filter(&mut self, channel_id: u32, filter_id: u32) -> Result<(), DeviceError> {
-        if channel_id != CHANNEL_ID { return Err(DeviceError::InvalidChannelId); }
+        if channel_id != CHANNEL_ID {
+            return Err(DeviceError::InvalidChannelId);
+        }
         let ch = self.channel.as_mut().ok_or(DeviceError::InvalidChannelId)?;
         let before = ch.filters.len();
         ch.filters.retain(|(id, _)| *id != filter_id);
-        if ch.filters.len() == before { return Err(DeviceError::InvalidChannelId); }
+        if ch.filters.len() == before {
+            return Err(DeviceError::InvalidChannelId);
+        }
         Ok(())
     }
 
@@ -666,12 +742,14 @@ impl Device for FtdiKlineDevice {
         }
         Ok(VersionInfo {
             firmware: "unknown".to_owned(),
-            dll:      DLL_VERSION.to_owned(),
-            api:      "04.04".to_owned(),
+            dll: DLL_VERSION.to_owned(),
+            api: "04.04".to_owned(),
         })
     }
 
-    fn get_last_error(&self) -> String { self.last_error.clone() }
+    fn get_last_error(&self) -> String {
+        self.last_error.clone()
+    }
 
     fn ioctl(
         &mut self,

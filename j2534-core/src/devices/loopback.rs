@@ -30,7 +30,9 @@ pub struct LoopbackDevice {
 }
 
 impl LoopbackDevice {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 impl Device for LoopbackDevice {
@@ -41,7 +43,9 @@ impl Device for LoopbackDevice {
     }
 
     fn close(&mut self, device_id: u32) -> Result<(), DeviceError> {
-        if device_id != DEVICE_ID { return Err(DeviceError::InvalidDeviceId); }
+        if device_id != DEVICE_ID {
+            return Err(DeviceError::InvalidDeviceId);
+        }
         *self = Self::default();
         Ok(())
     }
@@ -56,7 +60,9 @@ impl Device for LoopbackDevice {
         if !self.open || device_id != DEVICE_ID {
             return Err(DeviceError::InvalidDeviceId);
         }
-        if self.channel_open { return Err(DeviceError::ExceededLimit); }
+        if self.channel_open {
+            return Err(DeviceError::ExceededLimit);
+        }
         self.channel_open = true;
         Ok(CHANNEL_ID)
     }
@@ -121,15 +127,13 @@ impl Device for LoopbackDevice {
         }
         let before = self.periodic_msgs.len();
         self.periodic_msgs.retain(|(id, _, _)| *id != msg_id);
-        if self.periodic_msgs.len() == before { return Err(DeviceError::InvalidChannelId); }
+        if self.periodic_msgs.len() == before {
+            return Err(DeviceError::InvalidChannelId);
+        }
         Ok(())
     }
 
-    fn start_msg_filter(
-        &mut self,
-        channel_id: u32,
-        filter: &Filter,
-    ) -> Result<u32, DeviceError> {
+    fn start_msg_filter(&mut self, channel_id: u32, filter: &Filter) -> Result<u32, DeviceError> {
         if channel_id != CHANNEL_ID || !self.channel_open {
             return Err(DeviceError::InvalidChannelId);
         }
@@ -145,7 +149,9 @@ impl Device for LoopbackDevice {
         }
         let before = self.filters.len();
         self.filters.retain(|(id, _)| *id != filter_id);
-        if self.filters.len() == before { return Err(DeviceError::InvalidChannelId); }
+        if self.filters.len() == before {
+            return Err(DeviceError::InvalidChannelId);
+        }
         Ok(())
     }
 
@@ -172,7 +178,9 @@ impl Device for LoopbackDevice {
         })
     }
 
-    fn get_last_error(&self) -> String { self.last_error.clone() }
+    fn get_last_error(&self) -> String {
+        self.last_error.clone()
+    }
 
     fn ioctl(
         &mut self,

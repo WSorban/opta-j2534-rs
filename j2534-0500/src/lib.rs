@@ -34,7 +34,9 @@ pub extern "system" fn PassThruScanForDevices(pDeviceCount: *mut c_ulong) -> c_l
     if pDeviceCount.is_null() {
         return ERR_NULL_PARAMETER;
     }
-    unsafe { *pDeviceCount = 0; }
+    unsafe {
+        *pDeviceCount = 0;
+    }
     STATUS_NOERROR
 }
 
@@ -49,10 +51,7 @@ pub extern "system" fn PassThruGetNextDevice(psDevice: *mut SDEVICE) -> c_long {
 
 /// Establishes communication with the named pass-thru device.  §7.3.3
 #[unsafe(no_mangle)]
-pub extern "system" fn PassThruOpen(
-    pName: *const c_char,
-    pDeviceID: *mut c_ulong,
-) -> c_long {
+pub extern "system" fn PassThruOpen(pName: *const c_char, pDeviceID: *mut c_ulong) -> c_long {
     if pName.is_null() || pDeviceID.is_null() {
         return ERR_NULL_PARAMETER;
     }
@@ -236,7 +235,9 @@ pub extern "system" fn PassThruGetLastError(pErrorDescription: *mut c_char) -> c
     if pErrorDescription.is_null() {
         return ERR_NULL_PARAMETER;
     }
-    unsafe { *pErrorDescription = 0; }
+    unsafe {
+        *pErrorDescription = 0;
+    }
     STATUS_NOERROR
 }
 

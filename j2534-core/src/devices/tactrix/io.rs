@@ -44,7 +44,11 @@ impl BulkIo {
         let _ = handle.set_alternate_setting(1, 0);
 
         let (ep_in, ep_out) = find_bulk_endpoints(&handle)?;
-        Ok(Self { handle, ep_in, ep_out })
+        Ok(Self {
+            handle,
+            ep_in,
+            ep_out,
+        })
     }
 
     pub fn write_bulk(&mut self, buf: &[u8], timeout: Duration) -> Result<usize, TransportError> {
@@ -53,7 +57,11 @@ impl BulkIo {
             .map_err(map_rusb_err)
     }
 
-    pub fn read_bulk(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, TransportError> {
+    pub fn read_bulk(
+        &mut self,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, TransportError> {
         self.handle
             .read_bulk(self.ep_in, buf, timeout)
             .map_err(map_rusb_err)
@@ -66,9 +74,7 @@ impl Drop for BulkIo {
     }
 }
 
-fn find_bulk_endpoints(
-    handle: &DeviceHandle<GlobalContext>,
-) -> Result<(u8, u8), TransportError> {
+fn find_bulk_endpoints(handle: &DeviceHandle<GlobalContext>) -> Result<(u8, u8), TransportError> {
     let device = handle.device();
     let cfg = device
         .active_config_descriptor()

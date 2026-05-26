@@ -11,7 +11,10 @@
 //! underlying byte channel differs.
 
 use std::io::{Read, Write};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use serialport::SerialPort;
@@ -37,18 +40,26 @@ impl SerialTransport {
     }
 
     /// Return the port name as reported by the underlying driver.
-    pub fn name(&self) -> Option<String> { self.port.name() }
+    pub fn name(&self) -> Option<String> {
+        self.port.name()
+    }
 
     pub fn set_break(&mut self) -> Result<(), TransportError> {
-        self.port.set_break().map_err(|e| TransportError::Io(std::io::Error::other(e)))
+        self.port
+            .set_break()
+            .map_err(|e| TransportError::Io(std::io::Error::other(e)))
     }
 
     pub fn clear_break(&mut self) -> Result<(), TransportError> {
-        self.port.clear_break().map_err(|e| TransportError::Io(std::io::Error::other(e)))
+        self.port
+            .clear_break()
+            .map_err(|e| TransportError::Io(std::io::Error::other(e)))
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) -> Result<(), TransportError> {
-        self.port.set_timeout(timeout).map_err(|e| TransportError::Io(std::io::Error::other(e)))
+        self.port
+            .set_timeout(timeout)
+            .map_err(|e| TransportError::Io(std::io::Error::other(e)))
     }
 
     pub fn clear_input_buffer(&mut self) -> Result<(), TransportError> {
@@ -65,12 +76,17 @@ impl SerialTransport {
     pub fn spawn_reader(
         &self,
     ) -> Result<
-        (std::sync::mpsc::Receiver<Vec<u8>>, std::thread::JoinHandle<()>, Arc<AtomicBool>),
+        (
+            std::sync::mpsc::Receiver<Vec<u8>>,
+            std::thread::JoinHandle<()>,
+            Arc<AtomicBool>,
+        ),
         TransportError,
     > {
-        let stop       = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
-        let mut port = self.port
+        let mut port = self
+            .port
             .try_clone()
             .map_err(|e| TransportError::Io(std::io::Error::other(e)))?;
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -88,7 +104,9 @@ impl SerialTransport {
                         if e.kind() == std::io::ErrorKind::TimedOut
                             || e.kind() == std::io::ErrorKind::WouldBlock =>
                     {
-                        if stop_clone.load(Ordering::Relaxed) { break; }
+                        if stop_clone.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
                     Err(_) => break, // device disconnected or fatal I/O error
                 }

@@ -80,11 +80,7 @@ pub trait Device: Send {
     /// Install a message filter on the channel.
     ///
     /// Returns a filter handle.
-    fn start_msg_filter(
-        &mut self,
-        channel_id: u32,
-        filter: &Filter,
-    ) -> Result<u32, DeviceError>;
+    fn start_msg_filter(&mut self, channel_id: u32, filter: &Filter) -> Result<u32, DeviceError>;
 
     /// Remove the message filter identified by `filter_id`.
     fn stop_msg_filter(&mut self, channel_id: u32, filter_id: u32) -> Result<(), DeviceError>;

@@ -42,15 +42,18 @@ impl UsbBulkTransport {
         timeout: Duration,
     ) -> Result<Self, TransportError> {
         let handle = rusb::open_device_with_vid_pid(vid, pid)
-            .ok_or_else(|| {
-                TransportError::Io(std::io::Error::other("USB device not found"))
-            })?;
+            .ok_or_else(|| TransportError::Io(std::io::Error::other("USB device not found")))?;
 
-        handle.claim_interface(interface).map_err(|e| {
-            TransportError::Io(std::io::Error::other(e))
-        })?;
+        handle
+            .claim_interface(interface)
+            .map_err(|e| TransportError::Io(std::io::Error::other(e)))?;
 
-        Ok(Self { handle, ep_out, ep_in, timeout })
+        Ok(Self {
+            handle,
+            ep_out,
+            ep_in,
+            timeout,
+        })
     }
 }
 
@@ -58,7 +61,8 @@ impl Transport for UsbBulkTransport {
     fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
         let mut written = 0;
         while written < buf.len() {
-            let n = self.handle
+            let n = self
+                .handle
                 .write_bulk(self.ep_out, &buf[written..], self.timeout)
                 .map_err(|e| TransportError::Io(std::io::Error::other(e)))?;
             written += n;

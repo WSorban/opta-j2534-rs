@@ -192,6 +192,12 @@ cargo xtask install --device seeedstudio
 # Register the release DLL
 cargo xtask install --device seeedstudio --release
 
+# Generate a .reg file instead of writing to the registry
+cargo xtask regfile --device seeedstudio --release
+
+# Install from a Windows artifact
+Run `install-j2534-0404-tactrix.ps1` from the extracted artifact folder to copy the DLL into the official Program Files location and import the generated `.reg` file.
+
 # Override the registry subkey name or display name
 cargo xtask install --device seeedstudio --key MySeeed --name "My CAN Adapter"
 
@@ -201,6 +207,9 @@ cargo xtask uninstall --device seeedstudio
 
 The entry is written to `HKLM\SOFTWARE\WOW6432Node\PassThruSupport.04.04\<key>`
 (via `KEY_WOW64_32KEY`) so 32-bit diagnostic software finds it automatically.
+
+The DLL is installed into a stable Program Files location under `opta-j2534-rs`.
+For 32-bit builds that means `%ProgramFiles(x86)%\opta-j2534-rs\i686\...`, and for 64-bit builds `%ProgramFiles%\opta-j2534-rs\x86_64\...`.
 
 ### Direct cargo build
 
