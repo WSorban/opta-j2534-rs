@@ -76,8 +76,43 @@ Both shims are kept intentionally thin.  All protocol logic lives in `j2534-core
 | Feature flag | Device | Transport | Protocols | Status |
 |---|---|---|---|---|
 | `device-seeedstudio` | Seeed Studio USB-CAN Analyzer (and clones) | Serial / USB CDC | CAN (raw) | Working |
-| `device-opta` | Custom OPTA board (STM32G474) | USB bulk | CAN (planned) | `open()` only |
+| `device-opta` | Custom OPTA board (STM32G474) | USB bulk (libusb) | CAN (planned) | `open()` only |
+| `device-tactrix` | Tactrix Openport 2.0 | USB bulk (libusb-1.0, cross-platform) | ISO9141, ISO14230, CAN, ISO15765 | Working |
 | `device-loopback` | In-process loopback | None | All (echo) | Working |
+
+### Tactrix Openport 2.0
+
+Tactrix's reverse-engineered USB bulk wire protocol (ASCII `ati`/`ata`/`ato`
+control + binary `'a' 'r' <proto> <len> <kind> [<ts>] <data>` frames, with
+`aty`/`ary` for K-line fast init).
+
+The wire-protocol reverse engineering and the Rust frame parser used here are
+ported from the [`tuneforge`](https://github.com/firefighter-19/tuneforge/tree/master/crates/tuneforge-io/src/tactrix)
+project by [**firefighter-19**](https://github.com/firefighter-19), which in
+turn draws on [**dschultzca**'s open-source C driver](https://github.com/dschultzca/j2534) —
+the original libusb-based Tactrix reference used by RomRaider on
+non-Windows platforms.  This crate adds the J2534 `Device`-trait integration.
+
+Bulk I/O uses **libusb-1.0** via the `rusb` crate, which is cross-platform:
+on Linux/macOS it talks straight to the kernel USB stack; on Windows it
+routes through whichever libusb-compatible kernel driver is bound to the
+device (`WinUSB.sys`, `libusbK.sys`, `libusb0.sys`, or UsbDk).
+
+Channel-id and protocol-id are the same number on the wire (3=ISO9141,
+4=ISO14230, 5=CAN, 6=ISO15765).  K-line channels auto-install a PASS-all
+filter at connect; CAN/ISO15765 channels require an explicit
+`FLOW_CONTROL_FILTER` via `PassThruStartMsgFilter`.  K-line fast init is
+implemented via `PassThruIoctl(FAST_INIT)`; 5-baud init returns
+`NotSupported` (Tactrix's wire command for it is not publicly documented).
+Tactrix has no on-device periodic-message engine, no programmable voltage
+pin, and no per-filter remove command — those methods return
+`NotSupported`.
+
+**Windows driver caveat:** Tactrix's stock Windows driver is the
+proprietary `openport.sys`, which neither libusb nor any third-party tool
+can talk through.  Use Zadig / libwdi (or a custom INF) to rebind the
+device to `WinUSB.sys`, `libusbK`, or `libusb-win32` before this DLL can
+claim it.  No rebinding needed on Linux/macOS.
 
 ### Seeed Studio USB-CAN Analyzer
 
@@ -234,6 +269,7 @@ On 64-bit Windows, 32-bit diagnostic software reads from `HKLM\Software\WOW6432N
 | `Transport` trait | Complete |
 | Seeed Studio CAN analyzer | Working — raw CAN, software filters |
 | OPTA board (STM32G474) | `open()` connects via USB; channel ops stubbed pending framing protocol |
+| Tactrix Openport 2.0 | Working — ISO9141/14230/CAN/ISO15765, libusb-1.0 cross-platform |
 | Loopback device | Functional |
 | TCP transport | Complete |
 | Serial transport | Complete |

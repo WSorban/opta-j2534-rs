@@ -408,6 +408,12 @@ fn device_meta(name: &str) -> Option<DeviceMeta> {
             key:       "FTDI_KLine_Adapter",
             protocols: PROTO_ISO9141 | PROTO_ISO14230,
         }),
+        "tactrix" => Some(DeviceMeta {
+            vendor:    "Tactrix",
+            name:      "Openport 2.0",
+            key:       "Tactrix_Openport_2_0",
+            protocols: PROTO_ISO9141 | PROTO_ISO14230 | PROTO_CAN | PROTO_ISO15765,
+        }),
         _ => None,
     }
 }

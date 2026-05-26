@@ -33,6 +33,20 @@ fn dbg(msg: &str) {
         .chain(std::iter::once(0))
         .collect();
     unsafe { windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW(wide.as_ptr()); }
+
+    // Mirror to a file so callers can diagnose without DebugView.  The path
+    // is `%TEMP%\j2534-0404.log`; opens are append, errors silently ignored.
+    if let Ok(temp) = std::env::var("TEMP") {
+        let path = format!(r"{temp}\j2534-0404.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{msg}");
+        }
+    }
 }
 
 // ── Global device state ───────────────────────────────────────────────────────
@@ -55,6 +69,8 @@ fn make_device() -> Box<dyn Device> {
     { return Box::new(j2534_core::devices::loopback::LoopbackDevice::new()); }
     #[cfg(feature = "device-ftdi-kline")]
     { return Box::new(j2534_core::devices::ftdikline::FtdiKlineDevice::new()); }
+    #[cfg(feature = "device-tactrix")]
+    { return Box::new(j2534_core::devices::tactrix::TactrixDevice::new()); }
     panic!("no device feature enabled — build with --features device-<name>");
 }
 
@@ -126,19 +142,45 @@ unsafe fn write_cstr(dst: *mut c_char, src: &str) {
 pub extern "system" fn PassThruOpen(pName: *mut c_void, pDeviceID: *mut c_ulong) -> c_long {
     let _ = pName;
     if pDeviceID.is_null() { return ERR_NULL_PARAMETER; }
-    let result = {
-        let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
-        if guard.is_some() { return ERR_DEVICE_IN_USE; }
+    // catch_unwind guards the extern "system" boundary against any panic
+    // from device construction / open — a panic across the FFI boundary
+    // aborts the host process under MSVC.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(mut guard) = DEVICE.lock() else { return Err(DeviceError::Internal("DEVICE mutex poisoned".into())); };
+        if guard.is_some() { return Err(DeviceError::Internal("device already open".into())); }
         let mut dev = make_device();
         match dev.open(None) {
             Ok(id) => { *guard = Some(dev); Ok(id) }
             Err(e) => Err(e),
         }
-    };
+    }));
     match result {
-        Ok(id) => { dbg(&format!("[j2534] PassThruOpen OK id={id}")); unsafe { *pDeviceID = id as c_ulong; } STATUS_NOERROR }
-        Err(e) => { dbg(&format!("[j2534] PassThruOpen ERR {e}")); map_err(e) }
+        Ok(Ok(id)) => {
+            dbg(&format!("[j2534] PassThruOpen OK id={id}"));
+            unsafe { *pDeviceID = id as c_ulong; }
+            STATUS_NOERROR
+        }
+        Ok(Err(DeviceError::Internal(s))) if s == "device already open" => {
+            dbg("[j2534] PassThruOpen ERR device already open");
+            ERR_DEVICE_IN_USE
+        }
+        Ok(Err(e)) => {
+            dbg(&format!("[j2534] PassThruOpen ERR {e}"));
+            map_err(e)
+        }
+        Err(panic) => {
+            let msg = panic_msg(&panic);
+            dbg(&format!("[j2534] PassThruOpen PANIC {msg}"));
+            if let Ok(mut s) = LAST_ERROR.lock() { *s = format!("panic: {msg}"); }
+            ERR_FAILED
+        }
     }
+}
+
+fn panic_msg(p: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = p.downcast_ref::<&'static str>() { return (*s).to_owned(); }
+    if let Some(s) = p.downcast_ref::<String>() { return s.clone(); }
+    "unknown panic payload".into()
 }
 
 /// Closes the connection to the pass-thru device.  §7.2.2
@@ -155,8 +197,8 @@ pub extern "system" fn PassThruClose(DeviceID: c_ulong) -> c_long {
         }
     };
     match result {
-        Ok(()) => STATUS_NOERROR,
-        Err(e) => map_err(e),
+        Ok(()) => { dbg(&format!("[j2534] PassThruClose OK id={DeviceID}")); STATUS_NOERROR }
+        Err(e) => { dbg(&format!("[j2534] PassThruClose ERR id={DeviceID} {e}")); map_err(e) }
     }
 }
 
@@ -178,8 +220,8 @@ pub extern "system" fn PassThruConnect(
         }
     };
     match result {
-        Ok(id) => { dbg(&format!("[j2534] PassThruConnect OK proto={ProtocolID} baud={BaudRate} ch={id}")); unsafe { *pChannelID = id as c_ulong; } STATUS_NOERROR }
-        Err(e) => { dbg(&format!("[j2534] PassThruConnect ERR proto={ProtocolID} baud={BaudRate} {e}")); map_err(e) }
+        Ok(id) => { dbg(&format!("[j2534] PassThruConnect OK proto={ProtocolID} flags={Flags:#x} baud={BaudRate} ch={id}")); unsafe { *pChannelID = id as c_ulong; } STATUS_NOERROR }
+        Err(e) => { dbg(&format!("[j2534] PassThruConnect ERR proto={ProtocolID} flags={Flags:#x} baud={BaudRate} {e}")); map_err(e) }
     }
 }
 
@@ -194,8 +236,8 @@ pub extern "system" fn PassThruDisconnect(ChannelID: c_ulong) -> c_long {
         }
     };
     match result {
-        Ok(()) => STATUS_NOERROR,
-        Err(e) => map_err(e),
+        Ok(()) => { dbg(&format!("[j2534] PassThruDisconnect OK ch={ChannelID}")); STATUS_NOERROR }
+        Err(e) => { dbg(&format!("[j2534] PassThruDisconnect ERR ch={ChannelID} {e}")); map_err(e) }
     }
 }
 
@@ -217,13 +259,18 @@ pub extern "system" fn PassThruReadMsgs(
         }
     };
     match result {
-        Err(e) => map_err(e),
+        Err(e) => { dbg(&format!("[j2534] PassThruReadMsgs ERR ch={ChannelID} timeout={Timeout} {e}")); map_err(e) }
         Ok(msgs) => {
             let n = msgs.len();
             for (i, msg) in msgs.iter().enumerate() {
                 unsafe { msg_to_c(msg, pMsg.add(i)); }
             }
             unsafe { *pNumMsgs = n as c_ulong; }
+            let preview = msgs.first().map(|m| {
+                let take = m.data.len().min(16);
+                m.data[..take].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+            }).unwrap_or_default();
+            dbg(&format!("[j2534] PassThruReadMsgs OK ch={ChannelID} n={n} timeout={Timeout} first=[{preview}]"));
             if n == 0 && Timeout == 0 { ERR_BUFFER_EMPTY } else { STATUS_NOERROR }
         }
     }
@@ -240,6 +287,12 @@ pub extern "system" fn PassThruWriteMsgs(
     if pMsg.is_null() || pNumMsgs.is_null() { return ERR_NULL_PARAMETER; }
     let count = unsafe { *pNumMsgs } as usize;
     let msgs: Vec<Msg> = (0..count).map(|i| unsafe { msg_from_c(pMsg.add(i)) }).collect();
+    let preview = msgs.first().map(|m| {
+        let take = m.data.len().min(24);
+        format!("tx_flags={:#x} data=[{}]",
+            m.tx_flags,
+            m.data[..take].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "))
+    }).unwrap_or_default();
     let result = {
         let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
         match guard.as_mut() {
@@ -248,8 +301,8 @@ pub extern "system" fn PassThruWriteMsgs(
         }
     };
     match result {
-        Err(e) => { dbg(&format!("[j2534] PassThruWriteMsgs ERR ch={ChannelID} {e}")); map_err(e) }
-        Ok(sent) => { dbg(&format!("[j2534] PassThruWriteMsgs OK ch={ChannelID} sent={sent}")); unsafe { *pNumMsgs = sent as c_ulong; } STATUS_NOERROR }
+        Err(e) => { dbg(&format!("[j2534] PassThruWriteMsgs ERR ch={ChannelID} n={count} first=[{preview}] {e}")); map_err(e) }
+        Ok(sent) => { dbg(&format!("[j2534] PassThruWriteMsgs OK ch={ChannelID} sent={sent} first=[{preview}]")); unsafe { *pNumMsgs = sent as c_ulong; } STATUS_NOERROR }
     }
 }
 
@@ -312,6 +365,11 @@ pub extern "system" fn PassThruStartMsgFilter(
         flow_control: if pFlowControlMsg.is_null() { None }
                       else { Some(unsafe { msg_from_c(pFlowControlMsg) }) },
     };
+    let mask_hex = filter.mask.data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+    let pat_hex = filter.pattern.data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+    let fc_hex = filter.flow_control.as_ref()
+        .map(|m| m.data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| "(none)".to_owned());
     let result = {
         let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
         match guard.as_mut() {
@@ -320,8 +378,21 @@ pub extern "system" fn PassThruStartMsgFilter(
         }
     };
     match result {
-        Ok(id) => { unsafe { *pFilterID = id as c_ulong; } STATUS_NOERROR }
-        Err(e) => map_err(e),
+        Ok(id) => {
+            dbg(&format!(
+                "[j2534] PassThruStartMsgFilter OK ch={ChannelID} type={FilterType} \
+                 mask=[{mask_hex}] pattern=[{pat_hex}] flow=[{fc_hex}] id={id}"
+            ));
+            unsafe { *pFilterID = id as c_ulong; }
+            STATUS_NOERROR
+        }
+        Err(e) => {
+            dbg(&format!(
+                "[j2534] PassThruStartMsgFilter ERR ch={ChannelID} type={FilterType} \
+                 mask=[{mask_hex}] pattern=[{pat_hex}] flow=[{fc_hex}] {e}"
+            ));
+            map_err(e)
+        }
     }
 }
 
@@ -336,8 +407,8 @@ pub extern "system" fn PassThruStopMsgFilter(ChannelID: c_ulong, FilterID: c_ulo
         }
     };
     match result {
-        Ok(()) => STATUS_NOERROR,
-        Err(e) => map_err(e),
+        Ok(()) => { dbg(&format!("[j2534] PassThruStopMsgFilter OK ch={ChannelID} id={FilterID}")); STATUS_NOERROR }
+        Err(e) => { dbg(&format!("[j2534] PassThruStopMsgFilter ERR ch={ChannelID} id={FilterID} {e}")); map_err(e) }
     }
 }
 
@@ -419,6 +490,32 @@ pub extern "system" fn PassThruIoctl(
         | CLEAR_MSG_FILTERS
         | CLEAR_FUNCT_MSG_LOOKUP_TABLE => STATUS_NOERROR,
 
+        READ_VBATT => {
+            if pOutput.is_null() { return ERR_NULL_PARAMETER; }
+            let result = {
+                let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
+                match guard.as_mut() {
+                    None => Err(DeviceError::NotConnected),
+                    Some(dev) => dev.ioctl(ChannelID as u32, READ_VBATT as u32, None),
+                }
+            };
+            match result {
+                Err(e) => {
+                    dbg(&format!("[j2534] PassThruIoctl READ_VBATT ERR {e}"));
+                    map_err(e)
+                }
+                Ok(Some(IoctlData::Value(mv))) => {
+                    unsafe { *(pOutput as *mut c_ulong) = mv as c_ulong; }
+                    dbg(&format!("[j2534] PassThruIoctl READ_VBATT OK {mv}mV"));
+                    STATUS_NOERROR
+                }
+                Ok(_) => {
+                    dbg("[j2534] PassThruIoctl READ_VBATT ERR no value returned");
+                    ERR_FAILED
+                }
+            }
+        }
+
         SET_CONFIG => {
             if pInput.is_null() { return ERR_NULL_PARAMETER; }
             let list = unsafe { &*(pInput as *const SCONFIG_LIST) };
@@ -436,6 +533,11 @@ pub extern "system" fn PassThruIoctl(
                 } else {
                     Vec::new()
                 };
+            let params_summary = params.iter()
+                .map(|p| format!("{:#x}={}", p.parameter, p.value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            dbg(&format!("[j2534] PassThruIoctl SET_CONFIG ch={ChannelID} params=[{params_summary}]"));
             let result = {
                 let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
                 match guard.as_mut() {
@@ -515,6 +617,15 @@ pub extern "system" fn PassThruIoctl(
                 let msg = unsafe { msg_from_c(pInput as *const PASSTHRU_MSG) };
                 Some(IoctlData::Bytes(msg.data))
             };
+            let input_summary = match input_data.as_ref() {
+                Some(IoctlData::Bytes(b)) => {
+                    let take = b.len().min(24);
+                    let hex = b[..take].iter().map(|x| format!("{x:02X}"))
+                        .collect::<Vec<_>>().join(" ");
+                    format!("len={} bytes=[{hex}]", b.len())
+                }
+                _ => "null".to_owned(),
+            };
             let result = {
                 let Ok(mut guard) = DEVICE.lock() else { return ERR_FAILED; };
                 match guard.as_mut() {
@@ -527,8 +638,21 @@ pub extern "system" fn PassThruIoctl(
                 }
             };
             match result {
-                Err(e) => map_err(e),
+                Err(e) => {
+                    dbg(&format!("[j2534] PassThruIoctl FAST_INIT ERR ch={ChannelID} input={input_summary} {e}"));
+                    map_err(e)
+                }
                 Ok(output) => {
+                    let out_summary = match output.as_ref() {
+                        Some(IoctlData::Bytes(b)) => {
+                            let take = b.len().min(24);
+                            let hex = b[..take].iter().map(|x| format!("{x:02X}"))
+                                .collect::<Vec<_>>().join(" ");
+                            format!("len={} bytes=[{hex}]", b.len())
+                        }
+                        _ => "(no output)".to_owned(),
+                    };
+                    dbg(&format!("[j2534] PassThruIoctl FAST_INIT OK ch={ChannelID} input={input_summary} output={out_summary}"));
                     if !pOutput.is_null() {
                         if let Some(IoctlData::Bytes(data)) = output {
                             let out = unsafe { &mut *(pOutput as *mut PASSTHRU_MSG) };

@@ -3,11 +3,11 @@
 //! These are internal to `j2534-core`.  Select a device via its feature flag
 //! (e.g. `device-opta`) — the device pulls in whichever transport it needs.
 //!
-//! | Module     | Internal gate       | Dep         |
-//! |------------|---------------------|-------------|
-//! | tcp        | always              | none        |
-//! | usb_bulk   | `_transport-usb`    | `rusb`      |
-//! | serial     | `_transport-serial` | `serialport`|
+//! | Module     | Internal gate       | Dep              |
+//! |------------|---------------------|------------------|
+//! | tcp        | always              | none             |
+//! | usb_bulk   | `_transport-usb`    | `rusb`           |
+//! | serial     | `_transport-serial` | `serialport`     |
 
 pub mod tcp;
 
