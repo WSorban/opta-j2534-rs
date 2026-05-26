@@ -368,9 +368,8 @@ fn reg_file_contents(
     protocols: u32,
 ) -> String {
     let api_ver = format!("{}.{}", &api[..2], &api[2..]);
-    let root_path = format!(
-        r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\PassThruSupport.{api_ver}\{key_name}"
-    );
+    let root_path =
+        format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\PassThruSupport.{api_ver}\{key_name}");
 
     let mut out = String::new();
     out.push_str("Windows Registry Editor Version 5.00\r\n\r\n");
