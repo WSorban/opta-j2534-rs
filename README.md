@@ -41,7 +41,9 @@ opta-j2534-rs/
 ┌──────────────▼───────────────────────┐
 │   Device implementations             │  one per target device
 │   devices/seeedstudio.rs             │  → serial transport (USB virtual COM)
+│   devices/ftdikline.rs               │  → serial transport (FTDI USB-UART)
 │   devices/opta.rs                    │  → USB bulk transport
+│   devices/tactrix/                   │  → USB bulk (libusb-1.0)
 │   devices/loopback.rs                │  → in-process echo (no hardware)
 └──────────────┬───────────────────────┘
                │ uses (where applicable)
@@ -75,38 +77,41 @@ Both shims are kept intentionally thin.  All protocol logic lives in `j2534-core
 
 | Feature flag | Device | Transport | Protocols | Status |
 |---|---|---|---|---|
+| `device-tactrix` | Tactrix Openport 2.0 | USB bulk (libusb-1.0, cross-platform) | ISO9141, ISO14230, CAN, ISO15765 | Working — Honda K-line + CAN UDS flash verified end-to-end ([details](j2534-core/src/devices/tactrix/README.md)) |
 | `device-seeedstudio` | Seeed Studio USB-CAN Analyzer (and clones) | Serial / USB CDC | CAN (raw) | Working |
-| `device-opta` | Custom OPTA board (STM32G474) | USB bulk (libusb) | CAN (planned) | `open()` only |
-| `device-tactrix` | Tactrix Openport 2.0 | USB bulk (libusb-1.0, cross-platform) | ISO9141, ISO14230, CAN, ISO15765 | Working |
+| `device-ftdi-kline` | Generic FTDI USB-UART → K-line | Serial via `libftd2xx` | ISO9141, ISO14230 | Stub — opens the FTDI device, no protocol logic yet |
+| `device-opta` | Custom OPTA board (STM32G474) | USB bulk (rusb) | CAN (planned) | `open()` only |
 | `device-loopback` | In-process loopback | None | All (echo) | Working |
 
 ### Tactrix Openport 2.0
 
 Tactrix's reverse-engineered USB bulk wire protocol (ASCII `ati`/`ata`/`ato`
 control + binary `'a' 'r' <proto> <len> <kind> [<ts>] <data>` frames, with
-`aty`/`ary` for K-line fast init).
+`aty`/`ary` for K-line fast init, `atr`/`arr` for battery voltage, and
+`ats` for runtime K-line timing config).
 
-The wire-protocol reverse engineering and the Rust frame parser used here are
-ported from the [`tuneforge`](https://github.com/firefighter-19/tuneforge/tree/master/crates/tuneforge-io/src/tactrix)
-project by [**firefighter-19**](https://github.com/firefighter-19), which in
-turn draws on [**dschultzca**'s open-source C driver](https://github.com/dschultzca/j2534) —
+The frame parser and core wire protocol are ported from the
+[`tuneforge`](https://github.com/firefighter-19/tuneforge/tree/master/crates/tuneforge-io/src/tactrix)
+project by [**firefighter-19**](https://github.com/firefighter-19), which
+in turn draws on [**dschultzca**'s open-source C driver](https://github.com/dschultzca/j2534) —
 the original libusb-based Tactrix reference used by RomRaider on
-non-Windows platforms.  This crate adds the J2534 `Device`-trait integration.
+non-Windows platforms.  The custom-timing K-line wakeup (Honda PGM-FI's
+70 ms / 130 ms pattern), `READ_VBATT`, and the post-power-cycle
+SET_CONFIG re-apply behaviour were recovered from a USB capture against
+the stock Tactrix DLL.
 
 Bulk I/O uses **libusb-1.0** via the `rusb` crate, which is cross-platform:
 on Linux/macOS it talks straight to the kernel USB stack; on Windows it
 routes through whichever libusb-compatible kernel driver is bound to the
 device (`WinUSB.sys`, `libusbK.sys`, `libusb0.sys`, or UsbDk).
 
-Channel-id and protocol-id are the same number on the wire (3=ISO9141,
-4=ISO14230, 5=CAN, 6=ISO15765).  K-line channels auto-install a PASS-all
-filter at connect; CAN/ISO15765 channels require an explicit
-`FLOW_CONTROL_FILTER` via `PassThruStartMsgFilter`.  K-line fast init is
-implemented via `PassThruIoctl(FAST_INIT)`; 5-baud init returns
-`NotSupported` (Tactrix's wire command for it is not publicly documented).
-Tactrix has no on-device periodic-message engine, no programmable voltage
-pin, and no per-filter remove command — those methods return
-`NotSupported`.
+Verified workflows:
+- **Honda Keihin K-line (PGM-FI)** — full read session including custom-timing fast init, baud-rate switch sequence, and post-power-cycle re-init.
+- **Honda Keihin CAN UDS** — 2 MB ECU flash end-to-end (single-frame + multi-frame ISO-TP, 29-bit CAN IDs, `FLOW_CONTROL_FILTER`).
+
+See [`j2534-core/src/devices/tactrix/README.md`](j2534-core/src/devices/tactrix/README.md)
+for a detailed implementation-status matrix (J2534 method coverage,
+ioctl IDs, wire commands, and the unit-test inventory).
 
 **Windows driver caveat:** Tactrix's stock Windows driver is the
 proprietary `openport.sys`, which neither libusb nor any third-party tool
@@ -130,7 +135,9 @@ Message filtering is implemented in software — up to 8 simultaneous PASS or BL
 
 - Rust toolchain via [rustup](https://rustup.rs)
 - 32-bit MSVC target (required, see below): `rustup target add i686-pc-windows-msvc`
-- For `device-opta`: a working libusb installation, or let `rusb` build its bundled vendored copy
+- For `device-opta` and `device-tactrix`: a working libusb installation, or let `rusb` build its bundled vendored copy
+- For `device-tactrix` on Windows: the device must be bound to `WinUSB.sys` / `libusbK` / `libusb-win32` (see the Tactrix section above)
+- For `device-ftdi-kline`: FTDI's D2XX driver (`libftd2xx`); on Windows that's the standard FTDI VCP/D2XX install
 
 ### Default target: 32-bit Windows
 
@@ -209,17 +216,27 @@ cargo build -p j2534-0404 --features device-loopback
 
 On 32-bit Windows the MSVC linker decorates stdcall exports as `_PassThruOpen@8` rather than `PassThruOpen`.  A `.def` file is needed to strip the decoration so the DLL loader finds the plain names expected by J2534 clients.  This is not yet wired up — the DLL exports will need a `VENDOR32.DEF` before being registered with real diagnostic software.
 
+### Diagnostic logging
+
+The v04.04 shim mirrors every `PassThru*` entry/exit and every Tactrix wire-level TX/RX through two channels:
+
+- `OutputDebugStringW` — viewable in [DebugView](https://learn.microsoft.com/en-us/sysinternals/downloads/debugview) with *Capture > Global Win32* enabled.
+- A flat-file mirror at `%TEMP%\j2534-0404.log` (append-only).  Open in Notepad / `Get-Content -Wait` to tail in real time.
+
+When something goes wrong, the log shows the exact wire bytes both directions and the parsed frame kinds — much more useful than the J2534 error code surfaced to the host application.  Trace output is currently always-on; gating it behind an env var is on the to-do list if it ever becomes a perf concern.
+
 ## Adding a new device
 
-1. Create `j2534-core/src/devices/my_device.rs` and implement the `Device` trait.
-2. Choose a transport:
+1. Create `j2534-core/src/devices/my_device.rs` (or a `my_device/` directory if you need helper modules) and implement the `Device` trait.
+2. Choose how the device talks to the world:
    - UART / USB CDC → `backends::serial::SerialTransport`
-   - USB bulk → `backends::usb_bulk::UsbBulkTransport`
+   - USB bulk via the `Transport` trait → `backends::usb_bulk::UsbBulkTransport`
+   - USB bulk with per-call timeouts → use `rusb` directly inside the device module (like [`devices/tactrix/io.rs`](j2534-core/src/devices/tactrix/io.rs))
    - TCP socket → `backends::tcp::TcpTransport`
    - No hardware → implement `Device` directly (like `devices/loopback.rs`)
 3. Add a feature flag in `j2534-core/Cargo.toml`, pulling in the appropriate internal transport marker:
    ```toml
-   device-my-device = ["_transport-serial"]   # serial
+   device-my-device = ["_transport-serial"]            # serial
    device-my-device = ["dep:rusb", "_transport-usb"]   # USB bulk
    ```
 4. Register the module in `j2534-core/src/devices/mod.rs`:
@@ -231,6 +248,8 @@ On 32-bit Windows the MSVC linker decorates stdcall exports as `_PassThruOpen@8`
    ```toml
    device-my-device = ["j2534-core/device-my-device"]
    ```
+6. Add a branch to `make_device()` in [`j2534-0404/src/lib.rs`](j2534-0404/src/lib.rs) that constructs your device.
+7. Add an entry to `device_meta()` in [`xtask/src/main.rs`](xtask/src/main.rs) so the build tool knows your registry name, vendor, and supported-protocols bitmask.
 
 The new device is then available via `cargo xtask build --device my-device`.
 
@@ -262,14 +281,14 @@ On 64-bit Windows, 32-bit diagnostic software reads from `HKLM\Software\WOW6432N
 
 | Component | Status |
 |-----------|--------|
-| v04.04 API shim | Skeleton — exports all 14 functions |
-| v05.00 API shim | Skeleton — exports all 20 functions |
-| Shim → Device wiring | Not yet implemented |
+| v04.04 API shim | Working — all 14 functions delegate to the `Device` trait; verbose `OutputDebugStringW` + `%TEMP%\j2534-0404.log` tracing |
+| v05.00 API shim | Skeleton — all 20 functions exported, but most return canned errors; not yet wired to the `Device` trait |
 | `Device` trait | Complete |
 | `Transport` trait | Complete |
+| Tactrix Openport 2.0 | Working — Honda K-line PGM-FI and Honda CAN UDS verified end-to-end including 2 MB flash; see [tactrix README](j2534-core/src/devices/tactrix/README.md) |
 | Seeed Studio CAN analyzer | Working — raw CAN, software filters |
-| OPTA board (STM32G474) | `open()` connects via USB; channel ops stubbed pending framing protocol |
-| Tactrix Openport 2.0 | Working — ISO9141/14230/CAN/ISO15765, libusb-1.0 cross-platform |
+| FTDI K-line adapter | Stub — `open()` and feature plumbing only; protocol layer unimplemented |
+| OPTA board (STM32G474) | `open()` connects via USB; channel ops stubbed pending firmware framing protocol |
 | Loopback device | Functional |
 | TCP transport | Complete |
 | Serial transport | Complete |
