@@ -149,16 +149,13 @@ jobs:
           --release
           --features device-tactrix,rusb-vendored
           --target ${{ matrix.target }}
-      - name: stage flat artifact (strip lib-prefix, add device suffix)
-        run: |
-          mkdir -p artifact
-          cp target/${{ matrix.target }}/release/libopta_j2534_0404.so \
-             artifact/opta_j2534_0404_tactrix.so
+      - name: generate linux packaging assets
+        run: cargo xtask linux-package --device tactrix --api 0404 --release --target ${{ matrix.target }} --output artifact
       - name: upload linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: opta-j2534-0404-tactrix-${{ matrix.target }}
-          path: artifact/opta_j2534_0404_tactrix.so
+          path: artifact
           if-no-files-found: error
 
   release:

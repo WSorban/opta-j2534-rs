@@ -181,6 +181,20 @@ cross build -p j2534-0404 --release --features device-tactrix,rusb-vendored --ta
 
 The Rust cdylib output is `libopta_j2534_0404.so` (Unix convention prepends `lib`); CI strips the prefix and adds the device suffix when staging artifacts.  `cargo xtask build --device <name> --target x86_64-unknown-linux-gnu` does the same renaming locally.
 
+### Packaging Linux install assets
+
+The Linux release package includes the built shared library, a TOML device discovery manifest, and an install helper script that installs files into the new `/usr/share/passthru/{api}/devices` and `/usr/lib/passthru/{api}` locations.
+
+```bash
+cargo xtask build --device tactrix --api 0404 --release --target x86_64-unknown-linux-gnu
+cargo xtask linux-package --device tactrix --api 0404 --release --target x86_64-unknown-linux-gnu --output artifact
+```
+
+A generated artifact will include:
+- `opta_j2534_0404_tactrix.so`
+- `opta_j2534_0404_tactrix.toml`
+- `install-opta-j2534-0404-tactrix.sh`
+
 ### Using the build tool (recommended)
 
 The workspace includes an `xtask` build tool that compiles the DLL and names the output file after the target device.  Use it via the `cargo xtask` alias:
@@ -206,10 +220,9 @@ Output is always `target\i686-pc-windows-msvc\<profile>\j2534_<api>_<device>.dll
 cargo xtask build --device <name> [--api 0404|0500] [--release] [--target <triple>]
 ```
 
-### Installing (Windows registry)
+### Installing
 
-`cargo xtask install` registers the DLL so diagnostic software can find it.
-Must be run from an **elevated (Administrator) terminal**.
+On Windows, `cargo xtask install` registers the DLL so diagnostic software can find it. It must be run from an **elevated (Administrator) terminal**.
 
 ```powershell
 # Register the debug DLL (quick iteration during development)
@@ -217,7 +230,15 @@ cargo xtask install --device seeedstudio
 
 # Register the release DLL
 cargo xtask install --device seeedstudio --release
+```
 
+On Linux, `cargo xtask install` installs the built `.so` and generates the TOML discovery manifest into the spec-defined paths under `/usr/lib/passthru/{api}` and `/usr/share/passthru/{api}/devices`.
+
+```bash
+cargo xtask install --device tactrix --api 0404 --release --target x86_64-unknown-linux-gnu
+```
+
+```powershell
 # Generate a .reg file instead of writing to the registry
 cargo xtask regfile --device seeedstudio --release
 

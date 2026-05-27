@@ -33,6 +33,15 @@
 //! cargo xtask regfile --device <name> [--api <0404|0500>] [--release] [--target <triple>]
 //! ```
 //!
+//! ## linux-package
+//!
+//! Generates Linux J2534 release assets from an already-built shared library:
+//! the `.so` artifact, a TOML discovery manifest, and a shell install helper.
+//!
+//! ```text
+//! cargo xtask linux-package --device <name> [--api <0404|0500>] [--release] [--target <triple>] [--output <dir>]
+//! ```
+//!
 //! ## uninstall
 //!
 //! Removes the registry entry created by `install`.
@@ -72,6 +81,7 @@ fn main() -> ExitCode {
         "build" => build(&args[1..]),
         "install" => install(&args[1..]),
         "regfile" => regfile(&args[1..]),
+        "linux-package" => linux_package(&args[1..]),
         "uninstall" => uninstall(&args[1..]),
         "help" | "--help" | "-h" => {
             print_help();
@@ -219,30 +229,33 @@ fn install(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let install_path = installed_dll_path(&opts.api, &opts.device, &opts.target);
-    if let Some(parent) = install_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            eprintln!("error: failed to create install directory: {e}");
+    let dll_str = if cfg!(windows) {
+        let install_path = installed_dll_path(&opts.api, &opts.device, &opts.target);
+        if let Some(parent) = install_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("error: failed to create install directory: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        if let Err(e) = std::fs::copy(&dll, &install_path) {
+            eprintln!("error: failed to copy DLL to install location: {e}");
             return ExitCode::FAILURE;
         }
-    }
 
-    if let Err(e) = std::fs::copy(&dll, &install_path) {
-        eprintln!("error: failed to copy DLL to install location: {e}");
-        return ExitCode::FAILURE;
-    }
-
-    let dll_abs = std::fs::canonicalize(&install_path).unwrap_or(install_path);
-    let dll_str = dll_abs.to_str().unwrap();
-    // canonicalize on Windows prepends \\?\ — strip it for registry compatibility.
-    let dll_str = dll_str.strip_prefix(r"\\?\").unwrap_or(dll_str);
+        let dll_abs = std::fs::canonicalize(&install_path).unwrap_or(install_path);
+        let dll_str = dll_abs.to_str().unwrap();
+        dll_str.strip_prefix(r"\\?\").unwrap_or(dll_str).to_owned()
+    } else {
+        dll.to_str().unwrap().to_owned()
+    };
 
     install_platform(
         &opts.api,
         meta.key,
         meta.vendor,
         meta.name,
-        dll_str,
+        &dll_str,
         meta.protocols,
     )
 }
@@ -483,17 +496,214 @@ fn regfile(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn linux_package(args: &[String]) -> ExitCode {
+    let opts = match BuildOpts::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let meta = match device_meta(&opts.device) {
+        Some(m) => m,
+        None => {
+            eprintln!(
+                "error: unknown device `{}` — add it to device_meta()",
+                opts.device
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let profile = if opts.release { "release" } else { "debug" };
+    let (_, dll) = dll_paths(&opts.api, &opts.device, &opts.target, profile);
+
+    if !dll.exists() {
+        eprintln!(
+            "error: expected output not found: {}\n       Run `cargo xtask build --device {}` first.",
+            dll.display(),
+            opts.device
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let artifact_dir = opts
+        .output
+        .clone()
+        .unwrap_or_else(|| dll.parent().unwrap().to_path_buf());
+    if let Err(e) = std::fs::create_dir_all(&artifact_dir) {
+        eprintln!("error: failed to create artifact directory: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let packaged_lib = artifact_dir.join(dll.file_name().unwrap());
+    if packaged_lib != dll {
+        if let Err(e) = std::fs::copy(&dll, &packaged_lib) {
+            eprintln!("error: failed to stage library: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let lib_name = packaged_lib.file_name().unwrap().to_string_lossy();
+    let toml_name = format!("{}.toml", packaged_lib.file_stem().unwrap().to_string_lossy());
+    let toml_path = artifact_dir.join(&toml_name);
+    let toml_contents = linux_toml_contents(meta.name, meta.vendor, &lib_name, meta.protocols);
+    if let Err(e) = std::fs::write(&toml_path, toml_contents) {
+        eprintln!("error: failed to write TOML: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let install_script_name = format!("install-opta-j2534-{}-{}.sh", &opts.api, &opts.device);
+    let install_script_path = artifact_dir.join(&install_script_name);
+    let script_contents = linux_install_script(&lib_name, &toml_name, &opts.api);
+    if let Err(e) = std::fs::write(&install_script_path, script_contents) {
+        eprintln!("error: failed to write install script: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(e) = set_executable(&install_script_path) {
+        eprintln!("warning: failed to make install script executable: {e}");
+    }
+
+    eprintln!("packaged library: {}", packaged_lib.display());
+    eprintln!("packaged TOML: {}", toml_path.display());
+    eprintln!("install script: {}", install_script_path.display());
+    eprintln!("artifact directory: {}", artifact_dir.display());
+    ExitCode::SUCCESS
+}
+
+fn linux_toml_contents(name: &str, vendor: &str, library: &str, protocols: u32) -> String {
+    let protocols = linux_protocol_strings(protocols);
+    let mut out = String::new();
+    out.push_str("# generated by cargo xtask linux-package\n");
+    out.push_str("# install the shared library and this TOML file together so Linux J2534 discovery can find the device.\n\n");
+    out.push_str(&format!("name = {}\n", toml_string(name)));
+    out.push_str(&format!("vendor = {}\n", toml_string(vendor)));
+    out.push_str(&format!("library = {}\n", toml_string(library)));
+    out.push_str(&format!("config_application = {}\n\n", toml_string("")));
+    out.push_str("protocols = [\n");
+    for protocol in protocols {
+        out.push_str(&format!("    {}\n", toml_string(protocol)));
+    }
+    out.push_str("]\n");
+    out
+}
+
+fn linux_protocol_strings(protocols: u32) -> Vec<&'static str> {
+    let mut strings = Vec::new();
+    let mut saw_sci = false;
+
+    for (flag_name, bit) in PROTOCOL_FLAGS {
+        if protocols & *bit == 0 {
+            continue;
+        }
+
+        match *flag_name {
+            "SCI_A_ENGINE" | "SCI_A_TRANS" | "SCI_B_ENGINE" | "SCI_B_TRANS" => {
+                if !saw_sci {
+                    strings.push("SCI");
+                    saw_sci = true;
+                }
+            }
+            other => strings.push(other),
+        }
+    }
+
+    strings
+}
+
+fn toml_string(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{}\"", escaped)
+}
+
+fn linux_install_script(lib_name: &str, toml_name: &str, api: &str) -> String {
+    let api_dir = format!("{}.{}", &api[..2], &api[2..]);
+    format!(r###"#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$(id -u)" != "0" ]; then
+  echo "This installer must be run as root: sudo $0" >&2
+  exit 1
+fi
+
+script_dir="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+lib_name="{lib_name}"
+toml_name="{toml_name}"
+api_dir="{api_dir}"
+
+lib_dest="/usr/lib/passthru/${{api_dir}}"
+toml_dest="/usr/share/passthru/${{api_dir}}/devices"
+
+mkdir -p "$lib_dest" "$toml_dest"
+
+cp "$script_dir/$lib_name" "$lib_dest/"
+cp "$script_dir/$toml_name" "$toml_dest/"
+
+echo "Installed $lib_name -> $lib_dest"
+echo "Installed $toml_name -> $toml_dest"
+
+echo "If your application uses PASSTHRU_LIBRARY_PATH, make sure /usr/lib/passthru/${{api_dir}} is included."
+"###)
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::prelude::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn install_platform(
-    _api: &str,
+    api: &str,
     _key: &str,
-    _vendor: &str,
-    _name: &str,
-    _dll: &str,
-    _proto: u32,
+    vendor: &str,
+    name: &str,
+    dll: &str,
+    protocols: u32,
 ) -> ExitCode {
-    eprintln!("error: install is only supported on Windows");
-    ExitCode::FAILURE
+    let lib_name = Path::new(dll)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(dll);
+    let api_dir = format!("{}.{}", &api[..2], &api[2..]);
+    let lib_dest = Path::new("/usr/lib/passthru").join(&api_dir);
+    let toml_dest = Path::new("/usr/share/passthru").join(&api_dir).join("devices");
+
+    if let Err(e) = std::fs::create_dir_all(&lib_dest) {
+        eprintln!("error: failed to create library directory: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = std::fs::create_dir_all(&toml_dest) {
+        eprintln!("error: failed to create TOML directory: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let lib_path = lib_dest.join(lib_name);
+    if let Err(e) = std::fs::copy(dll, &lib_path) {
+        eprintln!("error: failed to copy library to {lib_path:?}: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let toml_name = format!("{}.toml", Path::new(lib_name).file_stem().unwrap().to_string_lossy());
+    let toml_path = toml_dest.join(&toml_name);
+    let toml_contents = linux_toml_contents(name, vendor, lib_name, protocols);
+    if let Err(e) = std::fs::write(&toml_path, toml_contents) {
+        eprintln!("error: failed to write TOML to {toml_path:?}: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    eprintln!("installed: {}", lib_path.display());
+    eprintln!("installed: {}", toml_path.display());
+    ExitCode::SUCCESS
 }
 
 // ── uninstall task ────────────────────────────────────────────────────────────
@@ -624,6 +834,7 @@ struct BuildOpts {
     api: String,
     release: bool,
     target: Option<String>,
+    output: Option<PathBuf>,
 }
 
 impl BuildOpts {
@@ -632,6 +843,7 @@ impl BuildOpts {
         let mut api = String::from("0404");
         let mut release = false;
         let mut target = Some(String::from("i686-pc-windows-msvc"));
+        let mut output = None::<PathBuf>;
 
         let mut i = 0;
         while i < args.len() {
@@ -648,6 +860,10 @@ impl BuildOpts {
                     i += 1;
                     target = Some(next(args, i, "--target")?);
                 }
+                "--output" => {
+                    i += 1;
+                    output = Some(PathBuf::from(next(args, i, "--output")?));
+                }
                 "--release" => {
                     release = true;
                 }
@@ -663,6 +879,7 @@ impl BuildOpts {
             api,
             release,
             target,
+            output,
         })
     }
 }
@@ -733,11 +950,12 @@ fn print_help() {
     println!("    cargo xtask <command> [OPTIONS]");
     println!();
     println!("COMMANDS:");
-    println!("    build      Compile the DLL and embed the device name in the filename");
-    println!("    install    Register the DLL in the Windows registry (requires Admin)");
-    println!("    regfile    Generate a .reg file for Windows registry installation");
-    println!("    uninstall  Remove the registry entry (requires Admin)");
-    println!("    help       Show this message");
+    println!("    build          Compile the DLL and embed the device name in the filename");
+    println!("    install        Register the DLL in the Windows registry or install Linux discovery assets");
+    println!("    regfile        Generate a .reg file for Windows registry installation");
+    println!("    linux-package  Generate Linux J2534 package assets (.so, .toml, install script)");
+    println!("    uninstall      Remove the registry entry (requires Admin)");
+    println!("    help           Show this message");
     println!();
     println!("OPTIONS:");
     println!(
