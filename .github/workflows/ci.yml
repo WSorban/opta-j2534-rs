@@ -174,25 +174,22 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: stage shared libs with target suffix in filename
+      - name: package release assets
         run: |
           mkdir -p release
           for dir in artifacts/opta-j2534-0404-tactrix-*/; do
             target="${dir#artifacts/opta-j2534-0404-tactrix-}"
             target="${target%/}"
-            for ext in dll so; do
-              src="${dir}opta_j2534_0404_tactrix.${ext}"
-              if [ -f "$src" ]; then
-                cp "$src" "release/opta_j2534_0404_tactrix-${target}.${ext}"
-              fi
-            done
+            (
+              cd "$dir"
+              zip -r "../../release/opta-j2534_0404_tactrix-${target}.zip" .
+            )
           done
           ls -la release/
       - name: create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release/*.dll
-            release/*.so
+            release/*.zip
           generate_release_notes: true
           fail_on_unmatched_files: true
