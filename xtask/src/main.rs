@@ -546,7 +546,10 @@ fn linux_package(args: &[String]) -> ExitCode {
     }
 
     let lib_name = packaged_lib.file_name().unwrap().to_string_lossy();
-    let toml_name = format!("{}.toml", packaged_lib.file_stem().unwrap().to_string_lossy());
+    let toml_name = format!(
+        "{}.toml",
+        packaged_lib.file_stem().unwrap().to_string_lossy()
+    );
     let toml_path = artifact_dir.join(&toml_name);
     let toml_contents = linux_toml_contents(meta.name, meta.vendor, &lib_name, meta.protocols);
     if let Err(e) = std::fs::write(&toml_path, toml_contents) {
@@ -620,7 +623,8 @@ fn toml_string(value: &str) -> String {
 
 fn linux_install_script(lib_name: &str, toml_name: &str, api: &str) -> String {
     let api_dir = format!("{}.{}", &api[..2], &api[2..]);
-    format!(r###"#!/usr/bin/env bash
+    format!(
+        r###"#!/usr/bin/env bash
 set -euo pipefail
 
 if [ "$(id -u)" != "0" ]; then
@@ -645,7 +649,8 @@ echo "Installed $lib_name -> $lib_dest"
 echo "Installed $toml_name -> $toml_dest"
 
 echo "If your application uses PASSTHRU_LIBRARY_PATH, make sure /usr/lib/passthru/${{api_dir}} is included."
-"###)
+"###
+    )
 }
 
 #[cfg(unix)]
@@ -676,7 +681,9 @@ fn install_platform(
         .unwrap_or(dll);
     let api_dir = format!("{}.{}", &api[..2], &api[2..]);
     let lib_dest = Path::new("/usr/lib/passthru").join(&api_dir);
-    let toml_dest = Path::new("/usr/share/passthru").join(&api_dir).join("devices");
+    let toml_dest = Path::new("/usr/share/passthru")
+        .join(&api_dir)
+        .join("devices");
 
     if let Err(e) = std::fs::create_dir_all(&lib_dest) {
         eprintln!("error: failed to create library directory: {e}");
@@ -693,7 +700,10 @@ fn install_platform(
         return ExitCode::FAILURE;
     }
 
-    let toml_name = format!("{}.toml", Path::new(lib_name).file_stem().unwrap().to_string_lossy());
+    let toml_name = format!(
+        "{}.toml",
+        Path::new(lib_name).file_stem().unwrap().to_string_lossy()
+    );
     let toml_path = toml_dest.join(&toml_name);
     let toml_contents = linux_toml_contents(name, vendor, lib_name, protocols);
     if let Err(e) = std::fs::write(&toml_path, toml_contents) {
@@ -951,7 +961,9 @@ fn print_help() {
     println!();
     println!("COMMANDS:");
     println!("    build          Compile the DLL and embed the device name in the filename");
-    println!("    install        Register the DLL in the Windows registry or install Linux discovery assets");
+    println!(
+        "    install        Register the DLL in the Windows registry or install Linux discovery assets"
+    );
     println!("    regfile        Generate a .reg file for Windows registry installation");
     println!("    linux-package  Generate Linux J2534 package assets (.so, .toml, install script)");
     println!("    uninstall      Remove the registry entry (requires Admin)");
