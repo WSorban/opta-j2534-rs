@@ -517,15 +517,28 @@ fn linux_package(args: &[String]) -> ExitCode {
     };
 
     let profile = if opts.release { "release" } else { "debug" };
-    let (_, dll) = dll_paths(&opts.api, &opts.device, &opts.target, profile);
+    let (src, dll) = dll_paths(&opts.api, &opts.device, &opts.target, profile);
 
     if !dll.exists() {
-        eprintln!(
-            "error: expected output not found: {}\n       Run `cargo xtask build --device {}` first.",
-            dll.display(),
-            opts.device
-        );
-        return ExitCode::FAILURE;
+        if src.exists() {
+            if let Some(parent) = dll.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("error: failed to create output directory: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Err(e) = std::fs::copy(&src, &dll) {
+                eprintln!("error: failed to stage device-named library: {e}");
+                return ExitCode::FAILURE;
+            }
+        } else {
+            eprintln!(
+                "error: expected output not found: {}\n       Run `cargo xtask build --device {}` first.",
+                dll.display(),
+                opts.device
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     let artifact_dir = opts
