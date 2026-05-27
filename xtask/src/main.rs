@@ -635,7 +635,7 @@ fn toml_string(value: &str) -> String {
 }
 
 fn linux_install_script(lib_name: &str, toml_name: &str, api: &str) -> String {
-    let api_dir = format!("{}.{}", &api[..2], &api[2..]);
+    let api_dir = api;
     format!(
         r###"#!/usr/bin/env bash
 set -euo pipefail

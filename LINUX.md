@@ -54,16 +54,16 @@ This document defines a standard for J2534 device discovery on Linux systems, re
 ### 5.1 Configuration Files
 
 Configuration files SHALL be placed at:
-`/usr/share/passthru/{api_version}/devices/*.toml`
+`/usr/share/passthru/{api}/devices/*.toml`
 
-Where `{api_version}` is the J2534 API version (e.g., `04.04`), and `*` represents any valid filename.
+Where `{api}` is the J2534 API token (`0404` or `0500`), and `*` represents any valid filename.
 
 ### 5.2 Shared Libraries
 
 Applications SHALL search for libraries in the following order:
 
-1. `/usr/lib/passthru/{api_version}/`
-2. `/usr/local/lib/passthru/{api_version}/`
+1. `/usr/lib/passthru/{api}/`
+2. `/usr/local/lib/passthru/{api}/`
 3. `$PASSTHRU_LIBRARY_PATH` (if set)
 
 The `library` field contains only the filename. Applications SHALL prepend search paths to locate the library.
@@ -74,8 +74,8 @@ The `library` field contains only the filename. Applications SHALL prepend searc
 
 Applications SHALL:
 
-1. Determine the target J2534 API version (e.g., `04.04`)
-2. Enumerate all `.toml` files from `/usr/share/passthru/{api_version}/devices/`
+1. Determine the target J2534 API token (e.g., `0404` or `0500`)
+2. Enumerate all `.toml` files from `/usr/share/passthru/{api}/devices/`
 3. Parse each file for required and optional fields
 4. Present available devices to user by `vendor` and `name`
 5. Load the corresponding library when device is selected
@@ -102,14 +102,14 @@ This specification is intended to support release artifacts containing:
 
 The CI workflow should build the Linux cdylib, then generate packaging assets from that shared library. The install helper must place files into the spec-defined locations:
 
-- shared libraries: `/usr/lib/passthru/{api_version}/`
-- manifest files: `/usr/share/passthru/{api_version}/devices/`
+- shared libraries: `/usr/lib/passthru/{api}/`
+- manifest files: `/usr/share/passthru/{api}/devices/`
 
 The generated install helper should:
 
 1. require root privileges
-2. copy the `.so` into `/usr/lib/passthru/{api_version}/`
-3. copy the TOML manifest into `/usr/share/passthru/{api_version}/devices/`
+2. copy the `.so` into `/usr/lib/passthru/{api}/`
+3. copy the TOML manifest into `/usr/share/passthru/{api}/devices/`
 4. document that applications may also rely on `PASSTHRU_LIBRARY_PATH`
 
 ### Example workflow command
