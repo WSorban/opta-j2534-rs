@@ -599,8 +599,9 @@ fn linux_toml_contents(name: &str, vendor: &str, library: &str, protocols: u32) 
     out.push_str(&format!("library = {}\n", toml_string(library)));
     out.push_str(&format!("config_application = {}\n\n", toml_string("")));
     out.push_str("protocols = [\n");
-    for protocol in protocols {
-        out.push_str(&format!("    {}\n", toml_string(protocol)));
+    for (i, protocol) in protocols.iter().enumerate() {
+        let comma = if i + 1 < protocols.len() { "," } else { "" };
+       out.push_str(&format!("    {}{}\n", toml_string(protocol), comma));
     }
     out.push_str("]\n");
     out
