@@ -6,9 +6,9 @@
 [Version]
 Signature   = "$Windows NT$"
 Class       = USBDevice
-ClassGUID   = \{88BAE032-5A81-49f0-BC3D-A4FF138216D6}
+ClassGUID   = \{{class_guid}}
 Provider    = %Provider%
-DriverVer   = 06/02/2026,1.0.0.4
+DriverVer   = {driver_ver_date},{driver_version}
 CatalogFile = opta_j2534_0404.cat
 
 [Manufacturer]
@@ -32,8 +32,8 @@ Needs   = WINUSB.NT.Services
 AddReg = WinUSB_HW_AddReg
 
 [WinUSB_HW_AddReg]
-HKR,,DeviceInterfaceGUIDs,0x10000,"\{C2E6EBE6-2FC5-4781-A4E5-B993B37CB069}"
+HKR,,DeviceInterfaceGUIDs,0x10000,"\{{device_interface_guid}}"
 
 [Strings]
-Provider  = "MCU Innovations, Inc."
+Provider  = "{provider}"
 CC4D.Name = "OPTA: Tactrix Openport 2.0 J2534 [WinUSB]"

@@ -3,3 +3,4 @@
 # Local signing-service credentials for `cargo xtask sign` (never commit).
 sign.env
 **/sign.env
+.trunk

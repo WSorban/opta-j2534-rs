@@ -82,9 +82,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use j2534_core::devices::{PROTOCOL_FLAGS, by_slug as device_meta};
+use j2534_core::devices::{DeviceMeta, PROTOCOL_FLAGS, by_slug as device_meta};
 use serde::Serialize;
 use tinytemplate::{TinyTemplate, format_unescaped};
+
+/// Publisher/brand written as the J2534 `Vendor` registry value for signed
+/// Windows assets (xtask install, regfile, and the MSI). This is the company
+/// that signs and ships the drivers, independent of the hardware manufacturer
+/// recorded in `DeviceMeta::vendor` (which is still used for Linux packaging).
+const PUBLISHER: &str = "MCU Innovations, Inc.";
+const DRIVER_VERSION: &str = "1.0.0.5";
+const WXS_UPGRADE_CODE: &str = "{F3A7D8B2-4E91-4C2D-A835-9B6E1F0C7D43}";
+const WXS_DLL_GUID: &str = "{2B4F8A1C-7E3D-4891-B25A-6C9F0E3D7B42}";
+const WXS_DRIVER_GUID: &str = "{8D1C3F7A-2B4E-4A91-95D3-1F6B8E2C4A7D}";
+const WXS_REG_GUID: &str = "{C4F2A8D1-3B7E-4C91-A5B2-8D9F1E3C6A7B}";
+const INF_CLASS_GUID: &str = "88BAE032-5A81-49f0-BC3D-A4FF138216D6";
+const INF_DEVICE_INTERFACE_GUID: &str = "C2E6EBE6-2FC5-4781-A4E5-B993B37CB069";
 
 // ── templates ─────────────────────────────────────────────────────────────────
 //
@@ -121,10 +134,6 @@ fn to_lf(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
 
-/// Empty render context for templates that take no variables.
-#[derive(Serialize)]
-struct EmptyContext {}
-
 #[derive(Serialize)]
 struct CdfContext {
     result_dir: String,
@@ -132,11 +141,41 @@ struct CdfContext {
 }
 
 #[derive(Serialize)]
+struct InfContext {
+    provider: String,
+    driver_ver_date: String,
+    driver_version: String,
+    class_guid: String,
+    device_interface_guid: String,
+}
+
+#[derive(Serialize)]
 struct WxsContext {
+    package_name: String,
+    version: String,
+    upgrade_code: String,
+    dll_guid: String,
+    driver_guid: String,
+    reg_guid: String,
+    publisher: String,
+    install_folder: String,
+    reg_key: String,
     dll_src: String,
     inf_src: String,
     cat_src: String,
     dll_name: String,
+    reg_values: Vec<WxsRegValue>,
+}
+
+#[derive(Serialize)]
+struct WxsRegValue {
+    name: String,
+    /// WiX registry value type: `"string"` or `"integer"`.
+    wtype: String,
+    /// XML-escaped value (decimal for integers).
+    value: String,
+    /// Exactly one value per component carries the registry key path.
+    keypath: bool,
 }
 
 #[derive(Serialize)]
@@ -250,7 +289,18 @@ fn build(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn default_install_dir(target: &Option<String>) -> PathBuf {
+/// Capitalize a device slug into its install-folder name (e.g. `tactrix` →
+/// `Tactrix`). Both the native `install` path and the MSI's `INSTALLFOLDER`
+/// use this so they resolve to the same on-disk location.
+fn device_dir_name(slug: &str) -> String {
+    let mut chars = slug.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn default_install_dir(target: &Option<String>, dir_name: &str) -> PathBuf {
     const INSTALL_ROOT: &str = "OPTA";
 
     let root = if let Some(t) = target {
@@ -269,27 +319,13 @@ fn default_install_dir(target: &Option<String>) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
     };
 
-    let arch = target
-        .as_deref()
-        .map(|t| {
-            if t.contains("i686") {
-                "i686"
-            } else if t.contains("x86_64") {
-                "x86_64"
-            } else if t.contains("aarch64") {
-                "aarch64"
-            } else {
-                "unknown"
-            }
-        })
-        .unwrap_or("unknown");
-
-    root.join(INSTALL_ROOT).join(arch)
+    root.join(INSTALL_ROOT).join(dir_name)
 }
 
 fn installed_dll_path(api: &str, device: &str, target: &Option<String>) -> PathBuf {
     let stem = format!("opta_j2534_{}_{}", api.replace('-', "_"), device);
-    default_install_dir(target).join(format!("{stem}.{}", dll_extension_for_target(target)))
+    default_install_dir(target, &device_dir_name(device))
+        .join(format!("{stem}.{}", dll_extension_for_target(target)))
 }
 
 // ── sign task ─────────────────────────────────────────────────────────────────
@@ -383,7 +419,13 @@ fn generate_tactrix_cat(out_dir: &Path) -> Option<ExitCode> {
     let inf = to_crlf(&render(
         "tactrix_inf",
         TACTRIX_INF_TEMPLATE,
-        &EmptyContext {},
+        &InfContext {
+            provider: PUBLISHER.to_owned(),
+            driver_ver_date: driver_ver_date(),
+            driver_version: DRIVER_VERSION.to_owned(),
+            class_guid: INF_CLASS_GUID.to_owned(),
+            device_interface_guid: INF_DEVICE_INTERFACE_GUID.to_owned(),
+        },
     ));
     std::fs::write(&inf_path, inf).unwrap_or_else(|e| panic!("failed to write INF: {e}"));
     eprintln!("output: {}", inf_path.display());
@@ -484,6 +526,17 @@ fn msi(args: &[String]) -> ExitCode {
         }
     };
 
+    let meta = match device_meta(&opts.device) {
+        Some(m) => m,
+        None => {
+            eprintln!(
+                "error: unknown device `{}` — add it to device_meta()",
+                opts.device
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
     let profile = if opts.release { "release" } else { "debug" };
     let (_, dll) = dll_paths(&opts.api, &opts.device, &opts.target, profile);
     let profile_dir = dll.parent().unwrap().to_path_buf();
@@ -514,7 +567,7 @@ fn msi(args: &[String]) -> ExitCode {
     };
 
     let dll_name = dll.file_name().unwrap().to_string_lossy();
-    let wxs = generate_wxs(&dll, &inf_path, &cat_path, &dll_name);
+    let wxs = generate_wxs(meta, &opts.api, &dll, &inf_path, &cat_path, &dll_name);
     std::fs::write(&wxs_path, &wxs).unwrap_or_else(|e| panic!("failed to write WXS: {e}"));
     eprintln!("generated: {}", wxs_path.display());
 
@@ -548,15 +601,64 @@ fn msi(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn generate_wxs(dll: &Path, inf: &Path, cat: &Path, dll_name: &str) -> String {
+/// Escape a string for use inside a double-quoted XML attribute value.
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn generate_wxs(
+    meta: &DeviceMeta,
+    api: &str,
+    dll: &Path,
+    inf: &Path,
+    cat: &Path,
+    dll_name: &str,
+) -> String {
+    let api_ver = format!("{}.{}", &api[..2], &api[2..]);
+    let reg_key = format!(r"SOFTWARE\PassThruSupport.{api_ver}\{}", meta.key);
+    // The installed library resolves to `[INSTALLFOLDER]<dll>` at install time,
+    // matching the absolute path the native install writes.
+    let func_lib = format!("[INSTALLFOLDER]{dll_name}");
+
+    let reg_values = registry_values(meta.name, &func_lib, meta.protocols)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, value))| {
+            let (wtype, value) = match value {
+                RegistryValue::String(s) => ("string", xml_escape(&s)),
+                RegistryValue::Dword(v) => ("integer", v.to_string()),
+            };
+            WxsRegValue {
+                name: name.to_owned(),
+                wtype: wtype.to_owned(),
+                value,
+                keypath: i == 0,
+            }
+        })
+        .collect();
+
+    let package_name = format!("{} J2534 Driver", meta.name);
     to_lf(&render(
         "driver_wxs",
         DRIVER_WXS_TEMPLATE,
         &WxsContext {
+            package_name,
+            version: DRIVER_VERSION.to_owned(),
+            upgrade_code: WXS_UPGRADE_CODE.to_owned(),
+            dll_guid: WXS_DLL_GUID.to_owned(),
+            driver_guid: WXS_DRIVER_GUID.to_owned(),
+            reg_guid: WXS_REG_GUID.to_owned(),
+            publisher: PUBLISHER.to_owned(),
+            install_folder: device_dir_name(meta.slug),
+            reg_key,
             dll_src: dll.display().to_string(),
             inf_src: inf.display().to_string(),
             cat_src: cat.display().to_string(),
             dll_name: dll_name.to_string(),
+            reg_values,
         },
     ))
 }
@@ -756,16 +858,15 @@ enum RegistryValue {
     Dword(u32),
 }
 
-fn registry_values(
-    vendor: &str,
-    name: &str,
-    dll: &str,
-    protocols: u32,
-) -> Vec<(&'static str, RegistryValue)> {
+/// The registry value set written for a device, shared by the native Windows
+/// install, the `.reg` file, and the MSI so all three stay byte-identical. The
+/// `Vendor` value is the signing `PUBLISHER`, not `DeviceMeta::vendor`.
+fn registry_values(name: &str, dll: &str, protocols: u32) -> Vec<(&'static str, RegistryValue)> {
     let mut values = Vec::new();
-    values.push(("Vendor", RegistryValue::String(vendor.to_owned())));
+    values.push(("Vendor", RegistryValue::String(PUBLISHER.to_owned())));
     values.push(("Name", RegistryValue::String(name.to_owned())));
     values.push(("FunctionLibrary", RegistryValue::String(dll.to_owned())));
+    values.push(("ConfigApplication", RegistryValue::String(String::new())));
     values.push(("ProtocolsSupported", RegistryValue::Dword(protocols)));
     for (flag_name, bit) in PROTOCOL_FLAGS {
         let v = if protocols & *bit != 0 { 1 } else { 0 };
@@ -774,19 +875,12 @@ fn registry_values(
     values
 }
 
-fn reg_file_contents(
-    api: &str,
-    key_name: &str,
-    vendor: &str,
-    name: &str,
-    dll: &str,
-    protocols: u32,
-) -> String {
+fn reg_file_contents(api: &str, key_name: &str, name: &str, dll: &str, protocols: u32) -> String {
     let api_ver = format!("{}.{}", &api[..2], &api[2..]);
     let root_path =
         format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\PassThruSupport.{api_ver}\{key_name}");
 
-    let entries = registry_values(vendor, name, dll, protocols)
+    let entries = registry_values(name, dll, protocols)
         .into_iter()
         .map(|(value_name, value)| {
             let rhs = match value {
@@ -814,7 +908,7 @@ fn reg_file_contents(
 fn install_platform(
     api: &str,
     key_name: &str,
-    vendor: &str,
+    _vendor: &str,
     name: &str,
     dll: &str,
     protocols: u32,
@@ -835,7 +929,7 @@ fn install_platform(
     };
 
     let write = || -> Result<(), std::io::Error> {
-        for (value_name, value) in registry_values(vendor, name, dll, protocols) {
+        for (value_name, value) in registry_values(name, dll, protocols) {
             match value {
                 RegistryValue::String(s) => key.set_value(value_name, &s)?,
                 RegistryValue::Dword(v) => key.set_value(value_name, &v)?,
@@ -889,14 +983,7 @@ fn regfile(args: &[String]) -> ExitCode {
     if let Some(parent) = reg_path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
-    let contents = reg_file_contents(
-        &opts.api,
-        meta.key,
-        meta.vendor,
-        meta.name,
-        install_str,
-        meta.protocols,
-    );
+    let contents = reg_file_contents(&opts.api, meta.key, meta.name, install_str, meta.protocols);
 
     std::fs::write(&reg_path, contents).unwrap_or_else(|e| panic!("write failed: {e}"));
     eprintln!("output: {}", reg_path.display());
@@ -1336,6 +1423,15 @@ fn build_timestamp() -> String {
         .unwrap_or(0);
     let (year, month, day) = civil_from_days((secs / 86_400) as i64);
     format!("{year:04}{month:02}{day:02}")
+}
+
+fn driver_ver_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    format!("{month:02}/{day:02}/{year:04}")
 }
 
 /// Convert days since the Unix epoch into a (year, month, day) date in UTC.
