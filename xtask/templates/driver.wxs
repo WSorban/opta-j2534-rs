@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <Package Name="OPTA: Tactrix J2534 Driver"
+           Manufacturer="MCU Innovations, Inc."
+           Version="1.0.0.4"
+           UpgradeCode="\{F3A7D8B2-4E91-4C2D-A835-9B6E1F0C7D43}"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFilesFolder">
+      <Directory Id="OPTAFolder" Name="OPTA">
+        <Directory Id="INSTALLFOLDER" Name="Tactrix" />
+      </Directory>
+    </StandardDirectory>
+
+    <SetProperty Id="InstallWinUSB"
+                 Value='"[WindowsFolder]Sysnative\pnputil.exe" /add-driver "[INSTALLFOLDER]opta_j2534_0404.inf" /install'
+                 Before="InstallWinUSB"
+                 Sequence="execute" />
+    <CustomAction Id="InstallWinUSB"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <ComponentGroup Id="Components" Directory="INSTALLFOLDER">
+
+      <Component Id="DllComp" Guid="\{2B4F8A1C-7E3D-4891-B25A-6C9F0E3D7B42}">
+        <File Id="DllFile" Source="{dll_src}" KeyPath="yes" />
+      </Component>
+
+      <Component Id="DriverComp" Guid="\{8D1C3F7A-2B4E-4A91-95D3-1F6B8E2C4A7D}">
+        <File Id="InfFile" Source="{inf_src}" KeyPath="yes" />
+        <File Id="CatFile" Source="{cat_src}" />
+      </Component>
+
+      <Component Id="RegComp" Guid="\{C4F2A8D1-3B7E-4C91-A5B2-8D9F1E3C6A7B}"
+                 Bitness="always32">
+        <RegistryKey Root="HKLM"
+                     Key="SOFTWARE\PassThruSupport.04.04\OPTA: Tactrix Openport 2.0 J2534">
+          <RegistryValue Name="Name" Type="string"
+                         Value="OPTA: Tactrix Openport 2.0 J2534" KeyPath="yes" />
+          <RegistryValue Name="Vendor" Type="string" Value="MCU Innovations, Inc." />
+          <RegistryValue Name="FunctionLibrary" Type="string"
+                         Value="[INSTALLFOLDER]{dll_name}" />
+          <RegistryValue Name="ConfigApplication" Type="string" Value="" />
+          <RegistryValue Name="CAN"      Type="integer" Value="1" />
+          <RegistryValue Name="ISO9141"  Type="integer" Value="1" />
+          <RegistryValue Name="ISO14230" Type="integer" Value="1" />
+          <RegistryValue Name="ISO15765" Type="integer" Value="1" />
+          <RegistryValue Name="J1850PWM" Type="integer" Value="0" />
+          <RegistryValue Name="J1850VPW" Type="integer" Value="0" />
+        </RegistryKey>
+      </Component>
+
+    </ComponentGroup>
+
+    <Feature Id="Complete" Level="1">
+      <ComponentGroupRef Id="Components" />
+    </Feature>
+
+    <InstallExecuteSequence>
+      <Custom Action="InstallWinUSB" After="InstallFiles" Condition="NOT Installed" />
+    </InstallExecuteSequence>
+
+  </Package>
+</Wix>

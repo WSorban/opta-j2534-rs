@@ -52,9 +52,13 @@ impl BulkIo {
     }
 
     pub fn write_bulk(&mut self, buf: &[u8], timeout: Duration) -> Result<usize, TransportError> {
-        self.handle
-            .write_bulk(self.ep_out, buf, timeout)
-            .map_err(map_rusb_err)
+        loop {
+            match self.handle.write_bulk(self.ep_out, buf, timeout) {
+                Err(rusb::Error::Interrupted) => continue,
+                Err(e) => return Err(map_rusb_err(e)),
+                Ok(n) => return Ok(n),
+            }
+        }
     }
 
     pub fn read_bulk(
@@ -62,9 +66,13 @@ impl BulkIo {
         buf: &mut [u8],
         timeout: Duration,
     ) -> Result<usize, TransportError> {
-        self.handle
-            .read_bulk(self.ep_in, buf, timeout)
-            .map_err(map_rusb_err)
+        loop {
+            match self.handle.read_bulk(self.ep_in, buf, timeout) {
+                Err(rusb::Error::Interrupted) => continue,
+                Err(e) => return Err(map_rusb_err(e)),
+                Ok(n) => return Ok(n),
+            }
+        }
     }
 }
 

@@ -13,6 +13,15 @@
 //! cargo xtask build --device <name> [--api <0404|0500>] [--release] [--target <triple>]
 //! ```
 //!
+//! ## sign
+//!
+//! Signs the built DLL via the internal signing service.  For `--device tactrix`
+//! also runs `inf2cat` to generate `driver/opta_j2534_0404.cat` and signs that too.
+//!
+//! ```text
+//! cargo xtask sign --device <name> [--api <0404|0500>] [--release] [--target <triple>]
+//! ```
+//!
 //! ## install
 //!
 //! Registers the DLL in the Windows registry so diagnostic software can find
@@ -56,6 +65,7 @@
 //!   --api      J2534 API version. `0404` (default) or `0500`.
 //!   --release  Build in release mode (default: debug).
 //!   --target   Rust target triple (default: i686-pc-windows-msvc).
+//!   --msi-timestamp  Append `YYYYMMDD` to MSI filenames (`msi` command).
 //!
 //! # Examples
 //!
@@ -70,8 +80,92 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use j2534_core::devices::{PROTOCOL_FLAGS, by_slug as device_meta};
+use serde::Serialize;
+use tinytemplate::{TinyTemplate, format_unescaped};
+
+// ── templates ─────────────────────────────────────────────────────────────────
+//
+// The text/config files emitted by xtask live as real template files under
+// `xtask/templates/` and are rendered with TinyTemplate. Literal `{` characters
+// inside the templates are escaped as `\{`.
+
+const TACTRIX_INF_TEMPLATE: &str = include_str!("../templates/tactrix.inf");
+const TACTRIX_CDF_TEMPLATE: &str = include_str!("../templates/tactrix.cdf");
+const DRIVER_WXS_TEMPLATE: &str = include_str!("../templates/driver.wxs");
+const REGISTRY_REG_TEMPLATE: &str = include_str!("../templates/registry.reg");
+const LINUX_TOML_TEMPLATE: &str = include_str!("../templates/linux_device.toml");
+const LINUX_INSTALL_SH_TEMPLATE: &str = include_str!("../templates/linux_install.sh");
+
+/// Render a template with the given context. Values are inserted verbatim
+/// (the default HTML-escaping formatter is disabled — none of these outputs
+/// are HTML).
+fn render<C: Serialize>(name: &str, template: &str, ctx: &C) -> String {
+    let mut tt = TinyTemplate::new();
+    tt.set_default_formatter(&format_unescaped);
+    tt.add_template(name, template)
+        .unwrap_or_else(|e| panic!("failed to parse template `{name}`: {e}"));
+    tt.render(name, ctx)
+        .unwrap_or_else(|e| panic!("failed to render template `{name}`: {e}"))
+}
+
+/// Normalize all line endings to CRLF (for files that require it: INF, CDF, REG).
+fn to_crlf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// Normalize all line endings to LF (for WXS, TOML and shell scripts).
+fn to_lf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+/// Empty render context for templates that take no variables.
+#[derive(Serialize)]
+struct EmptyContext {}
+
+#[derive(Serialize)]
+struct CdfContext {
+    result_dir: String,
+    inf_path: String,
+}
+
+#[derive(Serialize)]
+struct WxsContext {
+    dll_src: String,
+    inf_src: String,
+    cat_src: String,
+    dll_name: String,
+}
+
+#[derive(Serialize)]
+struct RegEntry {
+    name: String,
+    rhs: String,
+}
+
+#[derive(Serialize)]
+struct RegContext {
+    root_path: String,
+    entries: Vec<RegEntry>,
+}
+
+#[derive(Serialize)]
+struct LinuxTomlContext {
+    name: String,
+    vendor: String,
+    library: String,
+    config_application: String,
+    protocols: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct LinuxInstallContext {
+    lib_name: String,
+    toml_name: String,
+    api_dir: String,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -79,6 +173,8 @@ fn main() -> ExitCode {
 
     match task {
         "build" => build(&args[1..]),
+        "sign" => sign(&args[1..]),
+        "msi" => msi(&args[1..]),
         "install" => install(&args[1..]),
         "regfile" => regfile(&args[1..]),
         "linux-package" => linux_package(&args[1..]),
@@ -143,6 +239,14 @@ fn build(args: &[String]) -> ExitCode {
         std::fs::copy(&src_pdb, &dst_pdb).ok();
     }
 
+    #[cfg(windows)]
+    if opts.device == "tactrix" && is_windows_target(&opts.target) {
+        let profile_dir = dst.parent().unwrap().to_path_buf();
+        if let Some(code) = generate_tactrix_cat(&profile_dir) {
+            return code;
+        }
+    }
+
     ExitCode::SUCCESS
 }
 
@@ -186,6 +290,275 @@ fn default_install_dir(target: &Option<String>) -> PathBuf {
 fn installed_dll_path(api: &str, device: &str, target: &Option<String>) -> PathBuf {
     let stem = format!("opta_j2534_{}_{}", api.replace('-', "_"), device);
     default_install_dir(target).join(format!("{stem}.{}", dll_extension_for_target(target)))
+}
+
+// ── sign task ─────────────────────────────────────────────────────────────────
+
+/// Signing-service credentials. Read from the `OPTA_SIGN_URL` / `OPTA_SIGN_USER`
+/// environment variables, falling back to a git-ignored `xtask/sign.env` file
+/// (see `sign.env.example`). Keeping these out of source avoids committing the
+/// internal endpoint and credentials.
+fn sign_config() -> Result<(String, String), ()> {
+    let url = sign_var("OPTA_SIGN_URL");
+    let user = sign_var("OPTA_SIGN_USER");
+    match (url, user) {
+        (Some(url), Some(user)) => Ok((url, user)),
+        _ => {
+            eprintln!(
+                "error: signing credentials not configured.\n       \
+                 Set OPTA_SIGN_URL and OPTA_SIGN_USER, or copy \
+                 xtask/sign.env.example to xtask/sign.env and fill it in."
+            );
+            Err(())
+        }
+    }
+}
+
+/// Look up a signing variable: environment first, then `xtask/sign.env`.
+fn sign_var(key: &str) -> Option<String> {
+    if let Ok(v) = env::var(key) {
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("sign.env");
+    let contents = std::fs::read_to_string(path).ok()?;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == key {
+                let v = v.trim().trim_matches('"').to_owned();
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sign(args: &[String]) -> ExitCode {
+    let opts = match BuildOpts::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let profile = if opts.release { "release" } else { "debug" };
+    let (_, dll) = dll_paths(&opts.api, &opts.device, &opts.target, profile);
+
+    if !dll.exists() {
+        eprintln!(
+            "error: DLL not found: {}\n       Run `cargo xtask build --device {}` first.",
+            dll.display(),
+            opts.device
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if sign_file(&dll).is_err() {
+        return ExitCode::FAILURE;
+    }
+
+    if opts.device == "tactrix" {
+        let profile_dir = dll.parent().unwrap().to_path_buf();
+        if let Some(code) = sign_tactrix_driver(&profile_dir) {
+            return code;
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn generate_tactrix_cat(out_dir: &Path) -> Option<ExitCode> {
+    let inf_path = out_dir.join("opta_j2534_0404.inf");
+    let cdf_path = out_dir.join("opta_j2534_0404.cdf");
+    let cat_path = out_dir.join("opta_j2534_0404.cat");
+
+    let inf = to_crlf(&render(
+        "tactrix_inf",
+        TACTRIX_INF_TEMPLATE,
+        &EmptyContext {},
+    ));
+    std::fs::write(&inf_path, inf).unwrap_or_else(|e| panic!("failed to write INF: {e}"));
+    eprintln!("output: {}", inf_path.display());
+
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        _ => "x86",
+    };
+    let makecat = PathBuf::from(format!(
+        r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\{arch}\makecat.exe"
+    ));
+    if !makecat.exists() {
+        eprintln!("error: makecat.exe not found at {}", makecat.display());
+        return Some(ExitCode::FAILURE);
+    }
+
+    let cdf = to_crlf(&render(
+        "tactrix_cdf",
+        TACTRIX_CDF_TEMPLATE,
+        &CdfContext {
+            result_dir: out_dir.display().to_string(),
+            inf_path: inf_path.display().to_string(),
+        },
+    ));
+    std::fs::write(&cdf_path, cdf).unwrap_or_else(|e| panic!("failed to write .cdf: {e}"));
+
+    eprintln!("generating: {}", cat_path.display());
+    let status = Command::new(&makecat)
+        .arg(&cdf_path)
+        .status()
+        .expect("failed to spawn makecat.exe");
+
+    let _ = std::fs::remove_file(&cdf_path);
+
+    if !status.success() {
+        eprintln!("error: makecat failed");
+        return Some(ExitCode::FAILURE);
+    }
+    if !cat_path.exists() {
+        eprintln!("error: makecat succeeded but .cat was not created");
+        return Some(ExitCode::FAILURE);
+    }
+
+    None
+}
+
+fn sign_tactrix_driver(out_dir: &Path) -> Option<ExitCode> {
+    let cat_path = out_dir.join("opta_j2534_0404.cat");
+    if !cat_path.exists() {
+        eprintln!(
+            "error: {} not found — run `cargo xtask build --device tactrix` first",
+            cat_path.display()
+        );
+        return Some(ExitCode::FAILURE);
+    }
+    if sign_file(&cat_path).is_err() {
+        return Some(ExitCode::FAILURE);
+    }
+    None
+}
+
+fn sign_file(path: &Path) -> Result<(), ()> {
+    let (sign_url, sign_user) = sign_config()?;
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+
+    eprintln!("signing: {}", path.display());
+    let status = Command::new("curl.exe")
+        .args(["-k", "-sSL"])
+        .arg("-F")
+        .arg(format!("file=@{}", path.display()))
+        .arg("-u")
+        .arg(&sign_user)
+        .arg(&sign_url)
+        .arg("-o")
+        .arg(&tmp)
+        .status()
+        .expect("failed to spawn curl.exe");
+
+    if !status.success() || !tmp.exists() {
+        eprintln!("error: signing service failed for: {}", path.display());
+        return Err(());
+    }
+
+    std::fs::rename(&tmp, path).unwrap_or_else(|e| panic!("rename failed: {e}"));
+    eprintln!("signed:   {}", path.display());
+    Ok(())
+}
+
+// ── msi task ──────────────────────────────────────────────────────────────────
+
+fn msi(args: &[String]) -> ExitCode {
+    let opts = match BuildOpts::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let profile = if opts.release { "release" } else { "debug" };
+    let (_, dll) = dll_paths(&opts.api, &opts.device, &opts.target, profile);
+    let profile_dir = dll.parent().unwrap().to_path_buf();
+    let inf_path = profile_dir.join("opta_j2534_0404.inf");
+    let cat_path = profile_dir.join("opta_j2534_0404.cat");
+    let wxs_path = profile_dir.join("opta_j2534_0404.wxs");
+    let mut msi_stem = format!("opta_j2534_{}_{}", opts.api.replace('-', "_"), opts.device);
+    if opts.msi_timestamp {
+        msi_stem.push('_');
+        msi_stem.push_str(&build_timestamp());
+    }
+    let msi_path = profile_dir.join(format!("{msi_stem}.msi"));
+
+    for p in [&dll, &inf_path, &cat_path] {
+        if !p.exists() {
+            eprintln!(
+                "error: {} not found — run `cargo xtask build` and `cargo xtask sign` first",
+                p.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let arch = match opts.target.as_deref() {
+        Some(t) if t.contains("x86_64") => "x64",
+        Some(t) if t.contains("aarch64") => "arm64",
+        _ => "x86",
+    };
+
+    let dll_name = dll.file_name().unwrap().to_string_lossy();
+    let wxs = generate_wxs(&dll, &inf_path, &cat_path, &dll_name);
+    std::fs::write(&wxs_path, &wxs).unwrap_or_else(|e| panic!("failed to write WXS: {e}"));
+    eprintln!("generated: {}", wxs_path.display());
+
+    // Ensure the Util extension is available (idempotent).
+    let _ = Command::new("wix")
+        .args(["extension", "add", "WixToolset.Util.wixext", "--global"])
+        .status();
+
+    eprintln!("building MSI...");
+    let status = Command::new("wix")
+        .arg("build")
+        .arg(&wxs_path)
+        .args(["-arch", arch])
+        .args(["-ext", "WixToolset.Util.wixext"])
+        .arg("-o")
+        .arg(&msi_path)
+        .status()
+        .expect("failed to spawn wix");
+
+    if !status.success() {
+        eprintln!("error: wix build failed");
+        return ExitCode::FAILURE;
+    }
+
+    if sign_file(&msi_path).is_err() {
+        eprintln!("error: failed to sign MSI");
+        return ExitCode::FAILURE;
+    }
+
+    eprintln!("output: {}", msi_path.display());
+    ExitCode::SUCCESS
+}
+
+fn generate_wxs(dll: &Path, inf: &Path, cat: &Path, dll_name: &str) -> String {
+    to_lf(&render(
+        "driver_wxs",
+        DRIVER_WXS_TEMPLATE,
+        &WxsContext {
+            dll_src: dll.display().to_string(),
+            inf_src: inf.display().to_string(),
+            cat_src: cat.display().to_string(),
+            dll_name: dll_name.to_string(),
+        },
+    ))
 }
 
 // ── install task ──────────────────────────────────────────────────────────────
@@ -250,14 +623,41 @@ fn install(args: &[String]) -> ExitCode {
         dll.to_str().unwrap().to_owned()
     };
 
-    install_platform(
+    let result = install_platform(
         &opts.api,
         meta.key,
         meta.vendor,
         meta.name,
         &dll_str,
         meta.protocols,
-    )
+    );
+    if result != ExitCode::SUCCESS {
+        return result;
+    }
+
+    #[cfg(windows)]
+    if opts.device == "tactrix" {
+        let inf = workspace_root().join("driver").join("opta_j2534_0404.inf");
+        if !inf.exists() {
+            eprintln!("warning: driver\\opta_j2534_0404.inf not found — skipping pnputil");
+        } else {
+            eprintln!("installing WinUSB driver via pnputil...");
+            let status = Command::new("pnputil")
+                .args(["/add-driver"])
+                .arg(&inf)
+                .arg("/install")
+                .status()
+                .expect("failed to spawn pnputil");
+            if !status.success() {
+                eprintln!(
+                    "error: pnputil failed — run `cargo xtask sign --device tactrix` first if the .cat is missing or unsigned"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    result
 }
 
 #[cfg(windows)]
@@ -386,21 +786,28 @@ fn reg_file_contents(
     let root_path =
         format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\PassThruSupport.{api_ver}\{key_name}");
 
-    let mut out = String::new();
-    out.push_str("Windows Registry Editor Version 5.00\r\n\r\n");
-    out.push_str(&format!("[{root_path}]\r\n"));
-    for (value_name, value) in registry_values(vendor, name, dll, protocols) {
-        match value {
-            RegistryValue::String(s) => {
-                let escaped = s.replace('\\', r"\\").replace('"', "\\\"");
-                out.push_str(&format!("\"{value_name}\"=\"{escaped}\"\r\n"));
+    let entries = registry_values(vendor, name, dll, protocols)
+        .into_iter()
+        .map(|(value_name, value)| {
+            let rhs = match value {
+                RegistryValue::String(s) => {
+                    let escaped = s.replace('\\', r"\\").replace('"', "\\\"");
+                    format!("\"{escaped}\"")
+                }
+                RegistryValue::Dword(v) => format!("dword:{v:08x}"),
+            };
+            RegEntry {
+                name: value_name.to_owned(),
+                rhs,
             }
-            RegistryValue::Dword(v) => {
-                out.push_str(&format!("\"{value_name}\"=dword:{v:08x}\r\n"));
-            }
-        }
-    }
-    out
+        })
+        .collect();
+
+    to_crlf(&render(
+        "registry_reg",
+        REGISTRY_REG_TEMPLATE,
+        &RegContext { root_path, entries },
+    ))
 }
 
 #[cfg(windows)]
@@ -590,21 +997,22 @@ fn linux_package(args: &[String]) -> ExitCode {
 }
 
 fn linux_toml_contents(name: &str, vendor: &str, library: &str, protocols: u32) -> String {
-    let protocols = linux_protocol_strings(protocols);
-    let mut out = String::new();
-    out.push_str("# generated by cargo xtask linux-package\n");
-    out.push_str("# install the shared library and this TOML file together so Linux J2534 discovery can find the device.\n\n");
-    out.push_str(&format!("name = {}\n", toml_string(name)));
-    out.push_str(&format!("vendor = {}\n", toml_string(vendor)));
-    out.push_str(&format!("library = {}\n", toml_string(library)));
-    out.push_str(&format!("config_application = {}\n\n", toml_string("")));
-    out.push_str("protocols = [\n");
-    for (i, protocol) in protocols.iter().enumerate() {
-        let comma = if i + 1 < protocols.len() { "," } else { "" };
-        out.push_str(&format!("    {}{}\n", toml_string(protocol), comma));
-    }
-    out.push_str("]\n");
-    out
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let protocols = linux_protocol_strings(protocols)
+        .into_iter()
+        .map(esc)
+        .collect();
+    to_lf(&render(
+        "linux_toml",
+        LINUX_TOML_TEMPLATE,
+        &LinuxTomlContext {
+            name: esc(name),
+            vendor: esc(vendor),
+            library: esc(library),
+            config_application: String::new(),
+            protocols,
+        },
+    ))
 }
 
 fn linux_protocol_strings(protocols: u32) -> Vec<&'static str> {
@@ -630,41 +1038,16 @@ fn linux_protocol_strings(protocols: u32) -> Vec<&'static str> {
     strings
 }
 
-fn toml_string(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{}\"", escaped)
-}
-
 fn linux_install_script(lib_name: &str, toml_name: &str, api: &str) -> String {
-    let api_dir = api;
-    format!(
-        r###"#!/usr/bin/env bash
-set -euo pipefail
-
-if [ "$(id -u)" != "0" ]; then
-  echo "This installer must be run as root: sudo $0" >&2
-  exit 1
-fi
-
-script_dir="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
-lib_name="{lib_name}"
-toml_name="{toml_name}"
-api_dir="{api_dir}"
-
-lib_dest="/usr/lib/passthru/${{api_dir}}"
-toml_dest="/usr/share/passthru/${{api_dir}}/devices"
-
-mkdir -p "$lib_dest" "$toml_dest"
-
-cp "$script_dir/$lib_name" "$lib_dest/"
-cp "$script_dir/$toml_name" "$toml_dest/"
-
-echo "Installed $lib_name -> $lib_dest"
-echo "Installed $toml_name -> $toml_dest"
-
-echo "If your application uses PASSTHRU_LIBRARY_PATH, make sure /usr/lib/passthru/${{api_dir}} is included."
-"###
-    )
+    to_lf(&render(
+        "linux_install",
+        LINUX_INSTALL_SH_TEMPLATE,
+        &LinuxInstallContext {
+            lib_name: lib_name.to_owned(),
+            toml_name: toml_name.to_owned(),
+            api_dir: api.to_owned(),
+        },
+    ))
 }
 
 #[cfg(unix)]
@@ -859,6 +1242,7 @@ struct BuildOpts {
     release: bool,
     target: Option<String>,
     output: Option<PathBuf>,
+    msi_timestamp: bool,
 }
 
 impl BuildOpts {
@@ -868,6 +1252,7 @@ impl BuildOpts {
         let mut release = false;
         let mut target = Some(String::from("i686-pc-windows-msvc"));
         let mut output = None::<PathBuf>;
+        let mut msi_timestamp = false;
 
         let mut i = 0;
         while i < args.len() {
@@ -891,6 +1276,9 @@ impl BuildOpts {
                 "--release" => {
                     release = true;
                 }
+                "--msi-timestamp" => {
+                    msi_timestamp = true;
+                }
                 other => return Err(format!("unknown option `{other}`")),
             }
             i += 1;
@@ -904,6 +1292,7 @@ impl BuildOpts {
             release,
             target,
             output,
+            msi_timestamp,
         })
     }
 }
@@ -938,6 +1327,30 @@ impl UninstallOpts {
         validate_api(&api)?;
         Ok(Self { device, api })
     }
+}
+
+fn build_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    format!("{year:04}{month:02}{day:02}")
+}
+
+/// Convert days since the Unix epoch into a (year, month, day) date in UTC.
+/// Algorithm from Howard Hinnant's civil_from_days (public domain).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn validate_api(api: &str) -> Result<(), String> {
@@ -976,6 +1389,12 @@ fn print_help() {
     println!("COMMANDS:");
     println!("    build          Compile the DLL and embed the device name in the filename");
     println!(
+        "    sign           Sign the DLL (and driver .cat for tactrix) via the internal signing service"
+    );
+    println!(
+        "    msi            Build and sign a Windows MSI installer (requires wix dotnet tool)"
+    );
+    println!(
         "    install        Register the DLL in the Windows registry or install Linux discovery assets"
     );
     println!("    regfile        Generate a .reg file for Windows registry installation");
@@ -990,6 +1409,7 @@ fn print_help() {
     println!("    --api <ver>         J2534 API version: 0404 (default) or 0500");
     println!("    --release           Build/install in release mode");
     println!("    --target <triple>   Rust target triple (default: i686-pc-windows-msvc)");
+    println!("    --msi-timestamp     Append YYYYMMDD to MSI filenames (msi command)");
     println!();
     println!("    Display name and registry key are defined per-device in each device's META.");
     println!("    No extra flags are needed for install/uninstall.");

@@ -26,7 +26,7 @@ use consts::*;
 use types::*;
 
 use j2534_core::device::Device;
-use j2534_core::error::DeviceError;
+use j2534_core::error::{DeviceError, TransportError};
 use j2534_core::types::{Filter, IoctlData, Msg, ProgrammingTarget};
 
 // ── Debug logging ─────────────────────────────────────────────────────────────
@@ -121,7 +121,10 @@ fn map_err(e: DeviceError) -> i32 {
         DeviceError::ExceededLimit => ERR_EXCEEDED_LIMIT,
         DeviceError::BufferEmpty => ERR_BUFFER_EMPTY,
         DeviceError::BufferFull => ERR_BUFFER_FULL,
-        DeviceError::Transport(_) => ERR_DEVICE_NOT_CONNECTED,
+        DeviceError::Transport(e) => match e {
+            TransportError::Timeout => ERR_TIMEOUT,
+            _ => ERR_DEVICE_NOT_CONNECTED,
+        },
         DeviceError::Internal(_) => ERR_FAILED,
     };
     if let Ok(mut s) = LAST_ERROR.lock() {

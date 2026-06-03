@@ -61,7 +61,7 @@ mod imp {
     use super::io;
     use super::protocol::{PacketKind, ParseError, TactrixFrame, parse_frame};
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
@@ -106,6 +106,11 @@ mod imp {
     const FILTER_TYPE_BLOCK: u8 = 2;
     const FILTER_TYPE_FLOW_CONTROL: u8 = 3;
 
+    const RX_STATUS_TX_MSG_TYPE: u32 = 1 << 0;
+    const RX_STATUS_START_OF_MESSAGE: u32 = 1 << 1;
+    const RX_STATUS_TX_INDICATION: u32 = 1 << 3;
+    const RX_STATUS_CAN_29BIT_ID: u32 = 1 << 8;
+
     const TX_FLAG_ISO15765_FRAME_PAD: u32 = 0x40;
 
     // ── Backend handle ──────────────────────────────────────────────────────────
@@ -117,6 +122,12 @@ mod imp {
         io: Option<BulkIo>,
         rx_buf: Vec<u8>,
         channels: HashMap<u32, ChannelState>,
+        /// Data frames that arrived while a `wait_for_*` helper (e.g. the
+        /// READ_VBATT ioctl) was blocked waiting for a different reply.  These
+        /// must not be dropped — they belong to `read_msgs`, which drains this
+        /// queue before pulling new bytes off USB.  Without it, an app that
+        /// interleaves ReadMsgs with periodic Ioctl polling loses RX frames.
+        stashed_frames: VecDeque<TactrixFrame>,
         next_filter_id: AtomicU32,
         last_error: String,
         firmware: String,
@@ -143,6 +154,7 @@ mod imp {
                 io: None,
                 rx_buf: Vec::with_capacity(RX_BUF_INITIAL),
                 channels: HashMap::new(),
+                stashed_frames: VecDeque::new(),
                 next_filter_id: AtomicU32::new(1),
                 last_error: String::new(),
                 firmware: String::new(),
@@ -216,6 +228,15 @@ mod imp {
             }
         }
 
+        /// Park a `Data` frame that surfaced while we were waiting for an ack /
+        /// analog reading / etc. so `read_msgs` can deliver it later.  Non-Data
+        /// frames (stray acks, identifies) are dropped as before.
+        fn maybe_stash(&mut self, frame: TactrixFrame) {
+            if let TactrixFrame::Data { .. } = frame {
+                self.stashed_frames.push_back(frame);
+            }
+        }
+
         fn wait_for_ack(&mut self, timeout: Duration) -> Result<Option<u8>, DeviceError> {
             let deadline = Instant::now() + timeout;
             loop {
@@ -229,7 +250,7 @@ mod imp {
                         self.last_error = format!("Tactrix rejected command (are {info})");
                         return Err(DeviceError::Internal(self.last_error.clone()));
                     }
-                    _ => {} // ignore stray frames during handshake
+                    other => self.maybe_stash(other), // keep Data frames for read_msgs
                 }
             }
         }
@@ -247,7 +268,7 @@ mod imp {
                         self.last_error = format!("Tactrix rejected filter (are {info})");
                         return Err(DeviceError::Internal(self.last_error.clone()));
                     }
-                    _ => {}
+                    other => self.maybe_stash(other),
                 }
             }
         }
@@ -272,7 +293,7 @@ mod imp {
                         self.last_error = format!("Tactrix rejected atr (are {info})");
                         return Err(DeviceError::Internal(self.last_error.clone()));
                     }
-                    _ => {} // ignore other frame types arriving mid-stream
+                    other => self.maybe_stash(other), // keep Data frames for read_msgs
                 }
             }
         }
@@ -290,7 +311,7 @@ mod imp {
                         self.last_error = format!("Tactrix rejected fast init (are {info})");
                         return Err(DeviceError::Internal(self.last_error.clone()));
                     }
-                    _ => {} // stray Ack / Identify / Data — ignore during fast init
+                    other => self.maybe_stash(other), // keep Data frames for read_msgs
                 }
             }
         }
@@ -328,7 +349,7 @@ mod imp {
                         self.last_error = format!("Tactrix rejected identify (are {info})");
                         return Err(DeviceError::Internal(self.last_error.clone()));
                     }
-                    _ => {}
+                    other => self.maybe_stash(other),
                 }
             }
         }
@@ -457,40 +478,120 @@ mod imp {
         ) -> Result<Vec<Msg>, DeviceError> {
             let ch = self.channel_mut(channel_id)?;
             let protocol_id = ch.protocol_id;
-            let is_can = matches!(protocol_id, J2534_PROTO_CAN | J2534_PROTO_ISO15765);
+            let is_can_raw = protocol_id == J2534_PROTO_CAN;
+            let is_iso15765 = protocol_id == J2534_PROTO_ISO15765;
 
             let mut msgs = Vec::with_capacity(count as usize);
             let total_deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
 
             while (msgs.len() as u32) < count {
+                // For raw CAN channels, return each wire frame as one J2534
+                // message so passive loggers see atomic 8-byte CAN frames
+                // instead of a transport-level reassembly stream.
+                if is_can_raw {
+                    let frame = match self.stashed_frames.pop_front() {
+                        Some(f) => f,
+                        None => {
+                            let remaining =
+                                total_deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                if msgs.is_empty() {
+                                    return Err(DeviceError::Transport(TransportError::Timeout));
+                                }
+                                return Ok(msgs);
+                            }
+                            self.read_one_frame(remaining)?
+                        }
+                    };
+                    match frame {
+                        TactrixFrame::Data {
+                            kind,
+                            payload,
+                            timestamp_us,
+                            ..
+                        } => {
+                            if payload.len() < 4 {
+                                continue;
+                            }
+
+                            let mut rx_status = match kind {
+                                PacketKind::TxDone => RX_STATUS_TX_INDICATION,
+                                PacketKind::TxLoopback
+                                | PacketKind::TxLoopbackStart
+                                | PacketKind::LoopbackEnd => RX_STATUS_TX_MSG_TYPE,
+                                PacketKind::NormalStart => RX_STATUS_START_OF_MESSAGE,
+                                _ => 0,
+                            };
+
+                            let can_id = u32::from_be_bytes([
+                                payload[0], payload[1], payload[2], payload[3],
+                            ]);
+                            if can_id > 0x7FF {
+                                rx_status |= RX_STATUS_CAN_29BIT_ID;
+                            }
+
+                            msgs.push(Msg {
+                                protocol_id,
+                                msg_handle: 0,
+                                rx_status,
+                                tx_flags: 0,
+                                timestamp: timestamp_us,
+                                extra_data_index: payload.len() as u32,
+                                data: payload,
+                            });
+                        }
+                        TactrixFrame::Error { info } => {
+                            self.last_error = format!("Tactrix error mid-stream: {info}");
+                        }
+                        _ => {} // stray ack / identify / filter ack — ignore
+                    }
+                    continue;
+                }
+
                 let mut acc: Vec<u8> = Vec::new();
                 let mut got_first_data = false;
                 let mut ts: u32 = 0;
                 let mut started = false;
 
                 loop {
-                    let remaining = total_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        if started && !acc.is_empty() {
-                            // Partial — return what we have, like the reference does.
-                            break;
+                    let frame = match self.stashed_frames.pop_front() {
+                        Some(f) => f,
+                        None => {
+                            let remaining =
+                                total_deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                if started && !acc.is_empty() {
+                                    // Partial — return what we have, like the reference does.
+                                    break;
+                                }
+                                if msgs.is_empty() {
+                                    return Err(DeviceError::Transport(TransportError::Timeout));
+                                }
+                                return Ok(msgs);
+                            }
+                            self.read_one_frame(remaining)?
                         }
-                        if msgs.is_empty() {
-                            return Err(DeviceError::Transport(TransportError::Timeout));
-                        }
-                        return Ok(msgs);
-                    }
-
-                    let frame = self.read_one_frame(remaining)?;
+                    };
                     match frame {
                         TactrixFrame::Data {
                             kind: PacketKind::NormalStart,
+                            payload,
                             timestamp_us,
                             ..
                         } => {
                             started = true;
                             if timestamp_us != 0 {
                                 ts = timestamp_us;
+                            }
+                            if !payload.is_empty() {
+                                let slice: &[u8] =
+                                    if is_iso15765 && got_first_data && payload.len() >= 4 {
+                                        &payload[4..]
+                                    } else {
+                                        &payload
+                                    };
+                                acc.extend_from_slice(slice);
+                                got_first_data = true;
                             }
                         }
                         TactrixFrame::Data {
@@ -503,11 +604,12 @@ mod imp {
                             if timestamp_us != 0 {
                                 ts = timestamp_us;
                             }
-                            let slice: &[u8] = if is_can && got_first_data && payload.len() >= 4 {
-                                &payload[4..]
-                            } else {
-                                &payload
-                            };
+                            let slice: &[u8] =
+                                if is_iso15765 && got_first_data && payload.len() >= 4 {
+                                    &payload[4..]
+                                } else {
+                                    &payload
+                                };
                             acc.extend_from_slice(slice);
                             got_first_data = true;
                         }
@@ -525,7 +627,7 @@ mod imp {
                             // On CAN the payload is `<CAN_ID 4B><UDS bytes>`
                             // (single-frame) or the final ISO-TP fragment
                             // prefixed with CAN_ID (multi-frame) — accumulate it.
-                            if is_can && !payload.is_empty() {
+                            if is_iso15765 && !payload.is_empty() {
                                 let slice: &[u8] = if got_first_data && payload.len() >= 4 {
                                     &payload[4..]
                                 } else {
@@ -588,7 +690,7 @@ mod imp {
             let ch = self.channel_mut(channel_id)?;
             let wire = ch.wire_id;
             let protocol_id = ch.protocol_id;
-            let is_can = matches!(protocol_id, J2534_PROTO_CAN | J2534_PROTO_ISO15765);
+            let is_iso15765 = protocol_id == J2534_PROTO_ISO15765;
 
             let timeout = if timeout_ms == 0 {
                 HANDSHAKE_TIMEOUT
@@ -599,9 +701,12 @@ mod imp {
             let mut sent = 0u32;
             for m in msgs {
                 // For CAN/ISO15765 the Msg.data convention is `<CAN_ID 4B BE><payload>`,
-                // which is exactly what Tactrix `att` expects on the wire when
-                // tx_flags=ISO15765_FRAME_PAD.  No reshaping needed.
-                let tx_flags: u32 = if is_can {
+                // which is exactly what Tactrix `att` expects on the wire.  The
+                // ISO15765_FRAME_PAD flag is an ISO-TP directive (pad single
+                // frames to 8 bytes) and applies ONLY to ISO15765 (proto 6).
+                // Forcing it on a raw CAN channel makes the firmware treat the
+                // channel as ISO-TP and mis-handle plain frames.
+                let tx_flags: u32 = if is_iso15765 {
                     m.tx_flags | TX_FLAG_ISO15765_FRAME_PAD
                 } else {
                     m.tx_flags
@@ -640,7 +745,7 @@ mod imp {
             let ch = self.channel_mut(channel_id)?;
             let wire = ch.wire_id;
             let protocol_id = ch.protocol_id;
-            let is_can = matches!(protocol_id, J2534_PROTO_CAN | J2534_PROTO_ISO15765);
+            let is_iso15765 = protocol_id == J2534_PROTO_ISO15765;
 
             let filter_type_byte: u8 = match filter.filter_type {
                 1 => FILTER_TYPE_PASS,
@@ -655,7 +760,11 @@ mod imp {
             };
 
             // Wire format: `atf<ch> <type> <txflags> <data_size>\r\n<mask><pattern>[<flow>]`
-            let tx_flags = if is_can {
+            // ISO15765_FRAME_PAD (0x40) is an ISO-TP directive and belongs only
+            // on ISO15765 (proto 6) filters.  On a raw CAN (proto 5) PASS/BLOCK
+            // filter it makes the firmware expect ISO-TP padding and stop
+            // forwarding ordinary CAN frames — breaking passive logging.
+            let tx_flags = if is_iso15765 {
                 TX_FLAG_ISO15765_FRAME_PAD as u8
             } else {
                 0

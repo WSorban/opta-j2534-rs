@@ -1,0 +1,6 @@
+Windows Registry Editor Version 5.00
+
+[{root_path}]
+{{ for e in entries -}}
+"{e.name}"={e.rhs}
+{{ endfor -}}
