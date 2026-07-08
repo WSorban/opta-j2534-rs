@@ -99,6 +99,7 @@ mod imp {
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
     const READ_TIMEOUT: Duration = Duration::from_secs(1);
+    const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(5);
     const RX_BUF_INITIAL: usize = 2048;
     const RX_CHUNK: usize = 512;
 
@@ -112,6 +113,25 @@ mod imp {
     const RX_STATUS_CAN_29BIT_ID: u32 = 1 << 8;
 
     const TX_FLAG_ISO15765_FRAME_PAD: u32 = 0x40;
+
+    const CONFIG_DATA_RATE: u32 = 0x01;
+    const CONFIG_LOOPBACK: u32 = 0x03;
+    const CONFIG_P1_MIN: u32 = 0x06;
+    const CONFIG_P1_MAX: u32 = 0x07;
+    const CONFIG_P2_MIN: u32 = 0x08;
+    const CONFIG_P2_MAX: u32 = 0x09;
+    const CONFIG_P3_MIN: u32 = 0x0A;
+    const CONFIG_P3_MAX: u32 = 0x0B;
+    const CONFIG_P4_MIN: u32 = 0x0C;
+    const CONFIG_P4_MAX: u32 = 0x0D;
+    const CONFIG_W0: u32 = 0x0E;
+    const CONFIG_W1: u32 = 0x0F;
+    const CONFIG_W2: u32 = 0x10;
+    const CONFIG_W3: u32 = 0x11;
+    const CONFIG_W4: u32 = 0x12;
+    const CONFIG_TIDLE: u32 = 0x13;
+    const CONFIG_TINIL: u32 = 0x14;
+    const CONFIG_TWUP: u32 = 0x15;
 
     // ── Backend handle ──────────────────────────────────────────────────────────
 
@@ -226,6 +246,59 @@ mod imp {
                     self.rx_buf.extend_from_slice(&tmp[..n]);
                 }
             }
+        }
+
+        fn read_one_frame_for_read_msgs(
+            &mut self,
+            deadline: Option<Instant>,
+        ) -> Result<Option<TactrixFrame>, DeviceError> {
+            let Some(deadline) = deadline else {
+                return match self.read_one_frame(READ_SLICE_TIMEOUT) {
+                    Ok(frame) => Ok(Some(frame)),
+                    Err(DeviceError::Transport(TransportError::Timeout)) => Ok(None),
+                    Err(e) => Err(e),
+                };
+            };
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            match self.read_one_frame(remaining.min(READ_SLICE_TIMEOUT)) {
+                Ok(frame) => Ok(Some(frame)),
+                Err(DeviceError::Transport(TransportError::Timeout)) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        fn is_tactrix_ats_param(parameter: u32) -> bool {
+            matches!(
+                parameter,
+                CONFIG_DATA_RATE
+                    | CONFIG_LOOPBACK
+                    | CONFIG_P1_MIN
+                    | CONFIG_P1_MAX
+                    | CONFIG_P2_MIN
+                    | CONFIG_P2_MAX
+                    | CONFIG_P3_MIN
+                    | CONFIG_P3_MAX
+                    | CONFIG_P4_MIN
+                    | CONFIG_P4_MAX
+                    | CONFIG_W0
+                    | CONFIG_W1
+                    | CONFIG_W2
+                    | CONFIG_W3
+                    | CONFIG_W4
+                    | CONFIG_TIDLE
+                    | CONFIG_TINIL
+                    | CONFIG_TWUP
+            )
+        }
+
+        fn use_tactrix_can_wire_flags(ch: &ChannelState) -> bool {
+            ch.protocol_id == J2534_PROTO_ISO15765
+                || (ch.protocol_id == J2534_PROTO_CAN
+                    && ch.config.get(&CONFIG_LOOPBACK).copied() == Some(1))
         }
 
         /// Park a `Data` frame that surfaced while we were waiting for an ack /
@@ -482,7 +555,8 @@ mod imp {
             let is_iso15765 = protocol_id == J2534_PROTO_ISO15765;
 
             let mut msgs = Vec::with_capacity(count as usize);
-            let total_deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            let total_deadline =
+                (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
 
             while (msgs.len() as u32) < count {
                 // For raw CAN channels, return each wire frame as one J2534
@@ -491,17 +565,12 @@ mod imp {
                 if is_can_raw {
                     let frame = match self.stashed_frames.pop_front() {
                         Some(f) => f,
-                        None => {
-                            let remaining =
-                                total_deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                if msgs.is_empty() {
-                                    return Err(DeviceError::Transport(TransportError::Timeout));
-                                }
+                        None => match self.read_one_frame_for_read_msgs(total_deadline)? {
+                            Some(frame) => frame,
+                            None => {
                                 return Ok(msgs);
                             }
-                            self.read_one_frame(remaining)?
-                        }
+                        },
                     };
                     match frame {
                         TactrixFrame::Data {
@@ -556,21 +625,16 @@ mod imp {
                 loop {
                     let frame = match self.stashed_frames.pop_front() {
                         Some(f) => f,
-                        None => {
-                            let remaining =
-                                total_deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
+                        None => match self.read_one_frame_for_read_msgs(total_deadline)? {
+                            Some(frame) => frame,
+                            None => {
                                 if started && !acc.is_empty() {
                                     // Partial — return what we have, like the reference does.
                                     break;
                                 }
-                                if msgs.is_empty() {
-                                    return Err(DeviceError::Transport(TransportError::Timeout));
-                                }
                                 return Ok(msgs);
                             }
-                            self.read_one_frame(remaining)?
-                        }
+                        },
                     };
                     match frame {
                         TactrixFrame::Data {
@@ -689,8 +753,7 @@ mod imp {
         ) -> Result<u32, DeviceError> {
             let ch = self.channel_mut(channel_id)?;
             let wire = ch.wire_id;
-            let protocol_id = ch.protocol_id;
-            let is_iso15765 = protocol_id == J2534_PROTO_ISO15765;
+            let use_can_wire_flags = Self::use_tactrix_can_wire_flags(ch);
 
             let timeout = if timeout_ms == 0 {
                 HANDSHAKE_TIMEOUT
@@ -700,13 +763,11 @@ mod imp {
 
             let mut sent = 0u32;
             for m in msgs {
-                // For CAN/ISO15765 the Msg.data convention is `<CAN_ID 4B BE><payload>`,
-                // which is exactly what Tactrix `att` expects on the wire.  The
-                // ISO15765_FRAME_PAD flag is an ISO-TP directive (pad single
-                // frames to 8 bytes) and applies ONLY to ISO15765 (proto 6).
-                // Forcing it on a raw CAN channel makes the firmware treat the
-                // channel as ISO-TP and mis-handle plain frames.
-                let tx_flags: u32 = if is_iso15765 {
+                // Tactrix uses 0x40 for ISO15765, and also for raw CAN when
+                // the caller enabled J2534 LOOPBACK.  Some D-PDU stacks send
+                // complete padded CAN frames over proto 5 and rely on that
+                // firmware mode for TX indications and response delivery.
+                let tx_flags: u32 = if use_can_wire_flags {
                     m.tx_flags | TX_FLAG_ISO15765_FRAME_PAD
                 } else {
                     m.tx_flags
@@ -744,8 +805,7 @@ mod imp {
         ) -> Result<u32, DeviceError> {
             let ch = self.channel_mut(channel_id)?;
             let wire = ch.wire_id;
-            let protocol_id = ch.protocol_id;
-            let is_iso15765 = protocol_id == J2534_PROTO_ISO15765;
+            let use_can_wire_flags = Self::use_tactrix_can_wire_flags(ch);
 
             let filter_type_byte: u8 = match filter.filter_type {
                 1 => FILTER_TYPE_PASS,
@@ -759,12 +819,9 @@ mod imp {
                 }
             };
 
-            // Wire format: `atf<ch> <type> <txflags> <data_size>\r\n<mask><pattern>[<flow>]`
-            // ISO15765_FRAME_PAD (0x40) is an ISO-TP directive and belongs only
-            // on ISO15765 (proto 6) filters.  On a raw CAN (proto 5) PASS/BLOCK
-            // filter it makes the firmware expect ISO-TP padding and stop
-            // forwarding ordinary CAN frames — breaking passive logging.
-            let tx_flags = if is_iso15765 {
+            // Keep filter flags aligned with write flags; otherwise the
+            // firmware can ACK the filter but suppress matching CAN replies.
+            let tx_flags = if use_can_wire_flags {
                 TX_FLAG_ISO15765_FRAME_PAD as u8
             } else {
                 0
@@ -890,19 +947,19 @@ mod imp {
                         _ => return Err(DeviceError::NullParameter),
                     };
 
-                    // Forward each (parameter, value) to Tactrix as
-                    // `ats<channel> <param> <value>\r\n`.  Tactrix's `ats`
-                    // parameter IDs are J2534 SCONFIG IDs in decimal form —
-                    // notably TIDLE (20), TINIL (21), TWUP (22), and the
-                    // P/W series — which need to be set before the first
-                    // `att` so the firmware's init pulse uses the timings
-                    // the caller requested (e.g. Honda PGM-FI's 70 ms / 130 ms
-                    // K-line wakeup).
+                    // Forward firmware-backed parameters to Tactrix as
+                    // `ats<channel> <param> <value>\r\n`.  That includes
+                    // LOOPBACK (0x03): on CAN, this firmware appears to need
+                    // `ats5 3 1` before it reports TX status/ECU responses in
+                    // the D-PDU path.
                     //
                     // Best-effort: if Tactrix rejects a parameter we record
                     // it in last_error and keep going so other parameters
                     // still take effect.
                     for p in &params {
+                        if !Self::is_tactrix_ats_param(p.parameter) {
+                            continue;
+                        }
                         let cmd = format!("ats{} {} {}\r\n", wire, p.parameter, p.value);
                         if let Err(e) = self.send(cmd.as_bytes(), HANDSHAKE_TIMEOUT) {
                             self.last_error = format!(
@@ -983,6 +1040,9 @@ mod imp {
                             .collect()
                     };
                     for p in &cached {
+                        if !Self::is_tactrix_ats_param(p.parameter) {
+                            continue;
+                        }
                         let cmd = format!("ats{} {} {}\r\n", wire, p.parameter, p.value);
                         if let Err(e) = self.send(cmd.as_bytes(), HANDSHAKE_TIMEOUT) {
                             self.last_error = format!(
@@ -1094,6 +1154,58 @@ mod imp {
     impl Drop for TactrixDevice {
         fn drop(&mut self) {
             let _ = self.close(0);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn channel(protocol_id: u32, loopback: Option<u32>) -> ChannelState {
+            let mut config = HashMap::new();
+            if let Some(value) = loopback {
+                config.insert(CONFIG_LOOPBACK, value);
+            }
+            ChannelState {
+                protocol_id,
+                flags: 0,
+                baud: 500_000,
+                wire_id: protocol_id as u8,
+                filter_ids: Vec::new(),
+                config,
+            }
+        }
+
+        #[test]
+        fn iso15765_always_uses_can_wire_flags() {
+            assert!(TactrixDevice::use_tactrix_can_wire_flags(&channel(
+                J2534_PROTO_ISO15765,
+                None
+            )));
+        }
+
+        #[test]
+        fn raw_can_uses_can_wire_flags_only_when_loopback_enabled() {
+            assert!(!TactrixDevice::use_tactrix_can_wire_flags(&channel(
+                J2534_PROTO_CAN,
+                None
+            )));
+            assert!(!TactrixDevice::use_tactrix_can_wire_flags(&channel(
+                J2534_PROTO_CAN,
+                Some(0)
+            )));
+            assert!(TactrixDevice::use_tactrix_can_wire_flags(&channel(
+                J2534_PROTO_CAN,
+                Some(1)
+            )));
+        }
+
+        #[test]
+        fn non_can_protocols_do_not_use_can_wire_flags() {
+            assert!(!TactrixDevice::use_tactrix_can_wire_flags(&channel(
+                J2534_PROTO_ISO14230,
+                Some(1)
+            )));
         }
     }
 

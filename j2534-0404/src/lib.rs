@@ -385,7 +385,7 @@ pub extern "system" fn PassThruReadMsgs(
             dbg(&format!(
                 "[j2534] PassThruReadMsgs OK ch={ChannelID} n={n} timeout={Timeout} first=[{preview}]"
             ));
-            if n == 0 && Timeout == 0 {
+            if n == 0 {
                 ERR_BUFFER_EMPTY
             } else {
                 STATUS_NOERROR
@@ -763,8 +763,18 @@ pub extern "system" fn PassThruIoctl(
                 }
             };
             match result {
-                Ok(_) => STATUS_NOERROR,
-                Err(e) => map_err(e),
+                Ok(_) => {
+                    dbg(&format!(
+                        "[j2534] PassThruIoctl SET_CONFIG OK ch={ChannelID}"
+                    ));
+                    STATUS_NOERROR
+                }
+                Err(e) => {
+                    dbg(&format!(
+                        "[j2534] PassThruIoctl SET_CONFIG ERR ch={ChannelID} {e}"
+                    ));
+                    map_err(e)
+                }
             }
         }
 
