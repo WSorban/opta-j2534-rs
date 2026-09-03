@@ -269,6 +269,11 @@ cargo build -p j2534-0404 --features device-nucleo-f446re --release
 cargo build -p j2534-0404 --features device-loopback
 ```
 
+Diagnostic logging is disabled by default because it can contain raw vehicle
+traffic, including security-access exchanges. For a local diagnostic build
+only, explicitly add the `diagnostic-logging` feature. Do not distribute builds
+created with that feature.
+
 ### 32-bit stdcall decoration note
 
 On 32-bit Windows the MSVC linker decorates stdcall exports as `_PassThruOpen@8` rather than `PassThruOpen`.  A `.def` file is needed to strip the decoration so the DLL loader finds the plain names expected by J2534 clients.  This is not yet wired up — the DLL exports will need a `VENDOR32.DEF` before being registered with real diagnostic software.

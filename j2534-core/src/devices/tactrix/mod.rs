@@ -69,6 +69,18 @@ mod imp {
     use crate::error::{DeviceError, TransportError};
     use crate::types::{Filter, IoctlData, LogicalDescriptor, Msg, ProgrammingTarget, VersionInfo};
 
+    #[cfg(feature = "diagnostic-logging")]
+    macro_rules! trace_event {
+        ($($arg:tt)*) => {
+            trace(&format!($($arg)*))
+        };
+    }
+
+    #[cfg(not(feature = "diagnostic-logging"))]
+    macro_rules! trace_event {
+        ($($arg:tt)*) => {};
+    }
+
     /// Tactrix's FTDI-inherited USB VID.
     pub const TACTRIX_VID: u16 = 0x0403;
     /// USB PID of the Openport 2.0.  Older revisions use different PIDs.
@@ -220,14 +232,14 @@ mod imp {
                 match parse_frame(&self.rx_buf) {
                     Ok((consumed, frame)) => {
                         self.rx_buf.drain(..consumed);
-                        trace(&format!("tactrix RX frame: {}", frame_summary(&frame)));
+                        trace_event!("tactrix RX frame: {}", frame_summary(&frame));
                         return Ok(frame);
                     }
                     Err(ParseError::NeedMoreData) => {}
                     Err(e) => {
                         // Resync on garbage — drop one byte and try again.
                         self.last_error = format!("Tactrix parser desync: {e:?}");
-                        trace(&format!("tactrix parser desync: {e:?}, dropping 1 byte"));
+                        trace_event!("tactrix parser desync: {e:?}, dropping 1 byte");
                         if !self.rx_buf.is_empty() {
                             self.rx_buf.remove(0);
                             continue;
@@ -1209,8 +1221,13 @@ mod imp {
         }
     }
 
-    // ── Diagnostic trace (mirrors j2534-0404's dbg() into %TEMP%\j2534-0404.log) ──
+    // ── Opt-in diagnostic trace ──
+    //
+    // This includes raw vehicle traffic and is therefore compiled only when
+    // the diagnostic-logging feature is explicitly enabled. Customer builds
+    // must leave that feature disabled.
 
+    #[cfg(feature = "diagnostic-logging")]
     fn frame_summary(f: &TactrixFrame) -> String {
         match f {
             TactrixFrame::Ack { channel } => format!("Ack(channel={channel:?})"),
@@ -1245,6 +1262,7 @@ mod imp {
         }
     }
 
+    #[cfg(feature = "diagnostic-logging")]
     fn trace_bytes(label: &str, bytes: &[u8]) {
         let take = bytes.len().min(48);
         let hex: String = bytes[..take]
@@ -1259,7 +1277,11 @@ mod imp {
         ));
     }
 
-    #[cfg(windows)]
+    #[cfg(not(feature = "diagnostic-logging"))]
+    #[inline(always)]
+    fn trace_bytes(_label: &str, _bytes: &[u8]) {}
+
+    #[cfg(all(feature = "diagnostic-logging", windows))]
     fn trace(msg: &str) {
         use std::io::Write;
         use std::os::windows::ffi::OsStrExt;
@@ -1283,6 +1305,10 @@ mod imp {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(feature = "diagnostic-logging", not(windows)))]
+    fn trace(_msg: &str) {}
+
+    #[cfg(not(feature = "diagnostic-logging"))]
+    #[inline(always)]
     fn trace(_msg: &str) {}
 } // mod imp
